@@ -172,6 +172,15 @@ class OllamaProvider:
             _FAST_SEM.release()
 
 
+def get_replica_llm(base_url: str) -> LLMProvider:
+    """Provider yang sama tetapi ke server replika, dengan keep_alive pendek."""
+    llm = get_llm()
+    if isinstance(llm, OllamaProvider):
+        llm.base_url = base_url.rstrip("/")
+        llm.keep_alive = settings.ollama_replica_keep_alive
+    return llm
+
+
 def get_llm() -> LLMProvider:
     if settings.llm_provider == "ollama":
         return OllamaProvider(
