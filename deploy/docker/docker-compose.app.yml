@@ -40,6 +40,14 @@ services:
       timeout: 5s
       retries: 5
     mem_limit: 4g
+    # Hanya nvidia-smi (cek VRAM bebas sebelum memuat replika LLM); tanpa akses komputasi GPU.
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [utility]
 
   bot:
     image: icalora-backend:latest
