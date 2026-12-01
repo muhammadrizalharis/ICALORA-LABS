@@ -7,7 +7,8 @@ import json
 import re
 from pathlib import Path
 
-from app.services.llm.provider import get_llm
+from app.services.llm import replica
+from app.services.llm.provider import get_llm, get_replica_llm
 
 _JSON_RE = re.compile(r"\{.*\}|\[.*\]", re.DOTALL)
 
@@ -336,8 +337,11 @@ def grammar_check(text: str) -> dict:
     corrected_parts: list[str] = []
     issues: list[dict] = []
     seen: set[tuple[str, str]] = set()
-    for chunk in chunks:
-        c_corr, c_issues = _grammar_check_chunk(llm, chunk)
+    checked = replica.map_chunks(
+        llm, chunks, _grammar_check_chunk,
+        num_ctx=_GRAMMAR_NUM_CTX, make_replica=get_replica_llm,
+    )
+    for c_corr, c_issues in checked:
         corrected_parts.append(c_corr)
         for it in c_issues:
             key = (it["original"].lower(), it["suggestion"].lower())
@@ -414,7 +418,10 @@ def _llm_transform_long(system: str, text: str, *, temperature: float) -> str:
     chunks = _grammar_chunks(text, limit=_TRANSFORM_CHUNK_CHARS)
     if not chunks:
         return ""
-    parts = [_transform_chunk(llm, system, c, temperature) for c in chunks]
+    parts = replica.map_chunks(
+        llm, chunks, lambda m, c: _transform_chunk(m, system, c, temperature),
+        num_ctx=_TRANSFORM_NUM_CTX, make_replica=get_replica_llm,
+    )
     return "\n\n".join(parts).strip()
 
 

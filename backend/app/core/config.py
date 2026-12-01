@@ -61,6 +61,14 @@ class Settings(BaseSettings):
     # (default Ollama), "0" = langsung dilepas setelah tiap panggilan (hemat VRAM
     # saat server dibagi 24/7), "-1" = selalu residen. Dapat diubah via .env.
     ollama_keep_alive: str = Field(default="5m")
+    # Replika LLM oportunistik di GPU lain, format "url@gpu,url@gpu" (kosong = mati).
+    # Dipakai hanya untuk dokumen >= ollama_replica_min_chunks chunk, bila GPU tujuan
+    # punya VRAM bebas >= ollama_replica_min_free_mb; lihat services/llm/replica.py.
+    ollama_llm_replicas: str = Field(default="")
+    ollama_replica_min_free_mb: int = Field(default=28000)
+    ollama_replica_keep_alive: str = Field(default="60s")
+    ollama_replica_max_util: int = Field(default=40)
+    ollama_replica_min_chunks: int = Field(default=4)
     # keep_alive khusus embedding. Kosong = ikut ollama_keep_alive. "server" = tidak
     # dikirim, sehingga mengikuti OLLAMA_KEEP_ALIVE instance embedding (mis. bge-m3
     # yang sudah di-pin -1 oleh pemiliknya, agar tidak ikut terlepas).
