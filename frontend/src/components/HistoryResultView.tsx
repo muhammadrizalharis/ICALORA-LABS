@@ -27,6 +27,9 @@ export interface HistoryItemFull {
   expires_at?: string | null;
   retention_days?: number | null;
   file?: HistoryFileMeta | null;
+  summary?: { score?: number; score_label?: string } | null;
+  filename?: string | null;
+  expired?: boolean;
 }
 
 function fmtDate(iso: string | null): string {

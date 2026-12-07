@@ -68,7 +68,9 @@ function CopyInline({ text, children }: { text: string; children: React.ReactNod
 export default function FileInfoPanel({ item }: { item: HistoryItemFull }) {
   const feature = getFeature(item.tool);
   const file = item.file ?? null;
-  const exp = expiryInfo(item.expires_at);
+  const exp = item.expired
+    ? { label: "Kedaluwarsa", expired: true }
+    : expiryInfo(item.expires_at);
   const isPlagiarism = item.tool === "plagiarism-checker";
   const hasOriginalPdf = Boolean(
     isPlagiarism && item.result && (item.result as Record<string, unknown>).has_original_pdf,
@@ -88,7 +90,9 @@ export default function FileInfoPanel({ item }: { item: HistoryItemFull }) {
           </Row>
           <Row label="Judul">{item.title ?? feature?.name ?? item.tool}</Row>
           <Row label="Jenis alat">{feature?.name ?? item.tool}</Row>
-          {file?.filename && <Row label="Nama berkas">{file.filename}</Row>}
+          {(file?.filename ?? item.filename) && (
+            <Row label="Nama berkas">{file?.filename ?? item.filename}</Row>
+          )}
           {file?.byte_size != null && <Row label="Ukuran">{fmtBytes(file.byte_size)}</Row>}
           {file?.mime && <Row label="Tipe">{file.mime}</Row>}
           {sha && (

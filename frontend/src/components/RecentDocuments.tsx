@@ -8,6 +8,7 @@ import { useAuth } from "@/lib/auth";
 import { useJobs, useHistoryVersion } from "@/lib/useJobs";
 import { dismissJob, resumeActiveJobs, type Job } from "@/lib/jobs";
 import NewDocumentMenu from "@/components/NewDocumentMenu";
+import { ExpiredChip, ScoreChip, type HistorySummary } from "@/components/HistoryBadges";
 
 interface HistoryItem {
   id: number;
@@ -15,6 +16,9 @@ interface HistoryItem {
   title: string | null;
   input_preview: string | null;
   created_at: string | null;
+  summary?: HistorySummary | null;
+  filename?: string | null;
+  expired?: boolean;
 }
 
 function fmtDate(iso: string | null): string {
@@ -137,10 +141,17 @@ export default function RecentDocuments({ limit = 6 }: { limit?: number }) {
 
   const q = query.trim().toLowerCase();
 
-  function matchesQuery(tool: string, title: string | null, preview: string | null): boolean {
+  function matchesQuery(
+    tool: string,
+    title: string | null,
+    preview: string | null,
+    filename?: string | null,
+  ): boolean {
     if (!q) return true;
     const f = getFeature(tool);
-    return [title, preview, f?.name, tool].some((s) => (s ?? "").toLowerCase().includes(q));
+    return [title, preview, filename, f?.name, tool].some((s) =>
+      (s ?? "").toLowerCase().includes(q),
+    );
   }
 
   // Jangan tampilkan dobel: sembunyikan riwayat yang sudah diwakili kartu job "selesai".
@@ -149,7 +160,7 @@ export default function RecentDocuments({ limit = 6 }: { limit?: number }) {
   );
   const visibleJobs = jobs.filter((j) => matchesQuery(j.tool, j.title, null));
   const filteredItems = items.filter(
-    (it) => !doneJobIds.has(it.id) && matchesQuery(it.tool, it.title, it.input_preview),
+    (it) => !doneJobIds.has(it.id) && matchesQuery(it.tool, it.title, it.input_preview, it.filename),
   );
   // Tanpa pencarian: batasi ke `limit` dokumen terakhir. Saat mencari: tampilkan
   // semua yang cocok dari kumpulan yang diambil.
@@ -164,7 +175,8 @@ export default function RecentDocuments({ limit = 6 }: { limit?: number }) {
         </Link>
       </div>
       <p className="mb-3 text-xs text-neutral-400">
-        Hasil tersimpan maksimal {historyRetentionDays} hari, lalu dihapus otomatis dari server.
+        Berkas & isi hasil disimpan maksimal {historyRetentionDays} hari lalu dihapus otomatis;
+        ringkasan (judul, skor, tanggal) tetap tercatat.
       </p>
 
       <div className="mb-4 flex flex-wrap items-center gap-2">
@@ -220,14 +232,18 @@ export default function RecentDocuments({ limit = 6 }: { limit?: number }) {
                   <div className="truncate text-sm font-medium text-neutral-900 dark:text-neutral-100">
                     {it.title ?? f?.name ?? it.tool}
                   </div>
-                  {it.input_preview && (
-                    <div className="truncate text-xs text-neutral-400">{it.input_preview}</div>
+                  {(it.filename || it.input_preview) && (
+                    <div className="truncate text-xs text-neutral-400">
+                      {it.filename ?? it.input_preview}
+                    </div>
                   )}
                 </div>
+                <ScoreChip summary={it.summary} />
                 <div className="hidden shrink-0 text-xs text-neutral-400 sm:block">
                   {fmtDate(it.created_at)}
                 </div>
                 <StatusBadge status="done" />
+                {it.expired && <ExpiredChip />}
                 <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full border border-c text-neutral-400">
                   👁
                 </span>

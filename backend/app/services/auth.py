@@ -13,7 +13,7 @@ import hashlib
 import hmac
 import json
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import zstandard
 from sqlalchemy import text
@@ -353,14 +353,16 @@ def upsert_admin_user() -> dict:
 
 
 def purge_expired_history() -> int:
-    """Hapus riwayat yang lebih tua dari batas retensi (default 3 hari).
+    """Kosongkan riwayat yang lebih tua dari batas retensi (default 3 hari).
 
-    Dipanggil secara oportunistik setiap kali riwayat dicatat/dibaca sehingga
-    berkas hasil tidak disimpan melampaui masa simpan — sesuai kebijakan
-    retensi: lebih dari N hari, berkas dihapus permanen.
+    Dipanggil secara oportunistik setiap kali riwayat dicatat/dibaca. Sesuai
+    kebijakan retensi, berkas & isi hasil dihapus permanen — tetapi baris
+    riwayatnya tetap ada (judul, nama file, skor ringkas, status, tanggal) agar
+    pengguna masih melihat daftar pemeriksaannya, persis seperti layanan sejenis.
     """
     days = max(1, int(settings.history_retention_days))
     ensure_file_schema()
+    ensure_history_schema()
     with engine.begin() as c:
         c.execute(
             text(
@@ -371,12 +373,102 @@ def purge_expired_history() -> int:
         )
         res = c.execute(
             text(
-                "DELETE FROM tool_history "
-                "WHERE created_at < now() - make_interval(days => :days)"
+                "UPDATE tool_history SET result = NULL, input_preview = NULL, "
+                "purged_at = now() "
+                "WHERE purged_at IS NULL "
+                "AND created_at < now() - make_interval(days => :days)"
             ),
             {"days": days},
         )
     return res.rowcount or 0
+
+
+_SUMMARY_SCORE_KEYS: tuple[tuple[str, str], ...] = (
+    ("integrity_index", "Kemiripan"),
+    ("overall_similarity", "Kemiripan"),
+    ("similarity_index", "Kemiripan"),
+    ("ai_probability", "Terdeteksi AI"),
+    ("ai_percentage", "Terdeteksi AI"),
+    ("ai_score", "Terdeteksi AI"),
+    ("overall_score", "Nilai"),
+    ("score", "Skor"),
+)
+
+
+def history_summary(result: object) -> dict:
+    """Ringkasan kecil (skor utama) yang tetap disimpan setelah isi dihapus."""
+    if not isinstance(result, dict):
+        return {}
+    for key, label in _SUMMARY_SCORE_KEYS:
+        v = result.get(key)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 100:
+            return {"score": round(float(v), 1), "score_label": label}
+    return {}
+
+
+def _source_filename(result: object) -> str | None:
+    if isinstance(result, dict):
+        fn = result.get("source_filename")
+        if isinstance(fn, str) and fn.strip():
+            return fn.strip()[:300]
+    return None
+
+
+_HISTORY_SCHEMA_READY = False
+
+
+def ensure_history_schema() -> None:
+    """Kolom ringkasan riwayat (idempoten).
+
+    Saat kolom pertama kali dibuat: isi ringkasan riwayat yang masih ada, lalu
+    pulihkan baris riwayat yang dulu terhapus total oleh retensi lama dari
+    `tool_job` (judul, tool, tanggal — skor tidak lagi tersedia).
+    """
+    global _HISTORY_SCHEMA_READY
+    if _HISTORY_SCHEMA_READY:
+        return
+    with engine.begin() as c:
+        fresh = not c.execute(
+            text(
+                "SELECT 1 FROM information_schema.columns "
+                "WHERE table_name = 'tool_history' AND column_name = 'purged_at'"
+            )
+        ).first()
+        c.execute(text("ALTER TABLE tool_history ADD COLUMN IF NOT EXISTS summary jsonb"))
+        c.execute(text("ALTER TABLE tool_history ADD COLUMN IF NOT EXISTS filename text"))
+        c.execute(
+            text("ALTER TABLE tool_history ADD COLUMN IF NOT EXISTS purged_at timestamptz")
+        )
+        if fresh:
+            for r in c.execute(
+                text("SELECT id, result FROM tool_history WHERE result IS NOT NULL")
+            ).all():
+                c.execute(
+                    text(
+                        "UPDATE tool_history SET summary = CAST(:s AS jsonb), "
+                        "filename = :fn WHERE id = :id"
+                    ),
+                    {
+                        "s": json.dumps(history_summary(r.result)),
+                        "fn": _source_filename(r.result),
+                        "id": r.id,
+                    },
+                )
+            if c.execute(text("SELECT to_regclass('public.tool_job') IS NOT NULL")).scalar():
+                c.execute(
+                    text(
+                        "INSERT INTO tool_history "
+                        "(id, user_id, tool, title, created_at, purged_at, summary) "
+                        "SELECT DISTINCT ON (j.history_id) j.history_id, j.user_id, j.tool, "
+                        "left(j.title, 200), j.created_at, now(), '{}'::jsonb "
+                        "FROM tool_job j "
+                        "WHERE j.status = 'done' AND j.history_id IS NOT NULL "
+                        "AND j.user_id IS NOT NULL AND NOT EXISTS "
+                        "(SELECT 1 FROM tool_history h WHERE h.id = j.history_id) "
+                        "ORDER BY j.history_id, j.created_at"
+                    )
+                )
+    _HISTORY_SCHEMA_READY = True
 
 
 _FILE_SCHEMA_READY = False
@@ -527,12 +619,15 @@ def record_history(
     user_id: int, tool: str, title: str, input_preview: str, result: dict
 ) -> int | None:
     ensure_usage_schema()
+    ensure_history_schema()
     with engine.begin() as c:
         row = c.execute(
             text(
                 """
-                INSERT INTO tool_history (user_id, tool, title, input_preview, result)
-                VALUES (:uid, :tool, :title, :prev, CAST(:res AS jsonb))
+                INSERT INTO tool_history
+                    (user_id, tool, title, input_preview, result, summary, filename)
+                VALUES (:uid, :tool, :title, :prev, CAST(:res AS jsonb),
+                        CAST(:sum AS jsonb), :fn)
                 RETURNING id
                 """
             ),
@@ -542,6 +637,8 @@ def record_history(
                 "title": title[:200] if title else None,
                 "prev": input_preview[:500] if input_preview else None,
                 "res": _bounded_json(result),
+                "sum": json.dumps(history_summary(result)),
+                "fn": _source_filename(result),
             },
         ).first()
         c.execute(
@@ -638,60 +735,87 @@ def get_tool_file_by_history(
     }
 
 
+def _expiry(created, purged_at, days: int) -> tuple[bool, str | None]:
+    expires = (created + timedelta(days=days)) if created else None
+    expired = purged_at is not None or (
+        expires is not None and expires <= datetime.now(expires.tzinfo)
+    )
+    return expired, expires.isoformat() if expires else None
+
+
 def list_history(user_id: int, tool: str | None = None, limit: int = 50) -> list[dict]:
+    """Daftar riwayat — termasuk yang isinya sudah dihapus karena lewat masa simpan."""
     try:
         purge_expired_history()
     except Exception:  # noqa: BLE001, S110
         pass
+    ensure_history_schema()
     days = max(1, int(settings.history_retention_days))
     q = (
-        "SELECT id, tool, title, input_preview, created_at FROM tool_history "
-        "WHERE user_id = :uid AND created_at >= now() - make_interval(days => :days)"
+        "SELECT id, tool, title, input_preview, created_at, summary, filename, purged_at "
+        "FROM tool_history WHERE user_id = :uid"
     )
-    params: dict = {"uid": user_id, "limit": limit, "days": days}
+    params: dict = {"uid": user_id, "limit": limit}
     if tool:
         q += " AND tool = :tool"
         params["tool"] = tool
     q += " ORDER BY created_at DESC LIMIT :limit"
     with engine.connect() as c:
         rows = c.execute(text(q), params).all()
-    return [
-        {
-            "id": r.id,
-            "tool": r.tool,
-            "title": r.title,
-            "input_preview": r.input_preview,
-            "created_at": r.created_at.isoformat() if r.created_at else None,
-        }
-        for r in rows
-    ]
+    out = []
+    for r in rows:
+        expired, expires_at = _expiry(r.created_at, r.purged_at, days)
+        out.append(
+            {
+                "id": r.id,
+                "tool": r.tool,
+                "title": r.title,
+                "input_preview": None if expired else r.input_preview,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+                "summary": r.summary or {},
+                "filename": r.filename,
+                "expired": expired,
+                "expires_at": expires_at,
+            }
+        )
+    return out
 
 
-def get_history_item(user_id: int, item_id: int) -> dict | None:
+def get_history_item(
+    user_id: int, item_id: int, *, include_expired: bool = False
+) -> dict | None:
+    """Detail riwayat. Yang lewat masa simpan hanya dikembalikan bila
+    ``include_expired`` — tanpa isi (``result`` None), hanya ringkasannya."""
+    ensure_history_schema()
     days = max(1, int(settings.history_retention_days))
     with engine.connect() as c:
         r = c.execute(
             text(
-                "SELECT id, tool, title, input_preview, result, created_at "
-                "FROM tool_history WHERE user_id = :uid AND id = :id "
-                "AND created_at >= now() - make_interval(days => :days)"
+                "SELECT id, tool, title, input_preview, result, created_at, "
+                "summary, filename, purged_at "
+                "FROM tool_history WHERE user_id = :uid AND id = :id"
             ),
-            {"uid": user_id, "id": item_id, "days": days},
+            {"uid": user_id, "id": item_id},
         ).first()
     if not r:
         return None
     created = r.created_at
-    expires = (created + timedelta(days=days)) if created else None
+    expired, expires_at = _expiry(created, r.purged_at, days)
+    if expired and not include_expired:
+        return None
     return {
         "id": r.id,
         "tool": r.tool,
         "title": r.title,
-        "input_preview": r.input_preview,
-        "result": r.result,
+        "input_preview": None if expired else r.input_preview,
+        "result": None if expired else r.result,
         "created_at": created.isoformat() if created else None,
-        "expires_at": expires.isoformat() if expires else None,
+        "expires_at": expires_at,
         "retention_days": days,
-        "file": get_file_meta_by_history(user_id, item_id),
+        "summary": r.summary or {},
+        "filename": r.filename,
+        "expired": expired,
+        "file": None if expired else get_file_meta_by_history(user_id, item_id),
     }
 
 
