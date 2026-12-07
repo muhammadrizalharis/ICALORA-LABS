@@ -5,6 +5,94 @@ import Link from "next/link";
 import { API_BASE } from "@/lib/api";
 import HistoryResultView, { HistoryItemFull } from "@/components/HistoryResultView";
 import FileInfoPanel from "@/components/FileInfoPanel";
+import { getFeature } from "@/lib/features";
+import { scoreTone } from "@/components/HistoryBadges";
+
+function fmtDate(iso: string | null): string {
+  if (!iso) return "";
+  try {
+    return new Date(iso).toLocaleString("id-ID", { dateStyle: "long", timeStyle: "short" });
+  } catch {
+    return iso;
+  }
+}
+
+function ExpiredResult({ item }: { item: HistoryItemFull }) {
+  const feature = getFeature(item.tool);
+  const score = typeof item.summary?.score === "number" ? Math.round(item.summary.score) : null;
+  const tone = score != null ? scoreTone(score) : "var(--brand)";
+  return (
+    <div className="space-y-5">
+      <div className="min-w-0">
+        <div className="flex items-center gap-2">
+          <span className="text-2xl">{feature?.icon ?? "📄"}</span>
+          <h1 className="truncate text-xl font-bold text-neutral-900 dark:text-neutral-50">
+            {item.title ?? feature?.name ?? item.tool}
+          </h1>
+        </div>
+        <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-neutral-400">
+          {item.filename && <span className="truncate">{item.filename}</span>}
+          <span className="rounded-full border border-c px-2 py-0.5">
+            {feature?.name ?? item.tool}
+          </span>
+          <span>{fmtDate(item.created_at)}</span>
+          <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 font-medium text-emerald-600 dark:text-emerald-400">
+            Selesai
+          </span>
+        </div>
+      </div>
+      <div className="grid gap-4 sm:grid-cols-[1fr_14rem]">
+        <div className="grid place-items-center rounded-xl border border-dashed border-c surface-2 p-8 text-center">
+          <div>
+            <div className="text-3xl">🗂️</div>
+            <p className="mt-3 text-sm font-medium text-neutral-700 dark:text-neutral-200">
+              File hasil sudah melewati masa simpan di website.
+            </p>
+            <p className="mx-auto mt-1 max-w-md text-xs text-neutral-500 dark:text-neutral-400">
+              Demi privasi, berkas &amp; detail hasil hanya disimpan {item.retention_days ?? 3}{" "}
+              hari lalu dihapus otomatis. Jalankan pemeriksaan ulang untuk mendapatkan laporan
+              lengkap.
+            </p>
+            {feature && (
+              <Link
+                href={`/dashboard/tools/${item.tool}`}
+                className="mt-4 inline-block rounded-lg bg-[color:var(--brand)] px-4 py-2 text-sm font-medium text-white hover:opacity-90"
+              >
+                Periksa ulang
+              </Link>
+            )}
+          </div>
+        </div>
+        <div className="flex flex-col items-center justify-center rounded-xl border border-c surface-2 p-5">
+          <h2 className="mb-3 text-sm font-semibold text-neutral-700 dark:text-neutral-200">
+            Hasil Pemeriksaan
+          </h2>
+          {score != null ? (
+            <>
+              <div
+                className="grid h-28 w-28 place-items-center rounded-full"
+                style={{
+                  background: `conic-gradient(${tone} ${score * 3.6}deg, var(--brand-soft) 0deg)`,
+                }}
+              >
+                <div className="grid h-20 w-20 place-items-center rounded-full surface">
+                  <span className="text-xl font-bold" style={{ color: tone }}>
+                    {score}%
+                  </span>
+                </div>
+              </div>
+              <span className="mt-2 text-xs text-neutral-500 dark:text-neutral-400">
+                {item.summary?.score_label ?? "Skor"}
+              </span>
+            </>
+          ) : (
+            <span className="text-xs text-neutral-400">Skor tidak tercatat.</span>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 export default function HistoryViewPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
@@ -71,7 +159,7 @@ export default function HistoryViewPage({ params }: { params: Promise<{ id: stri
         {!loading && item && (
           <div className="grid gap-6 lg:grid-cols-[1fr_20rem]">
             <div className="min-w-0">
-              <HistoryResultView item={item} />
+              {item.expired ? <ExpiredResult item={item} /> : <HistoryResultView item={item} />}
             </div>
             <FileInfoPanel item={item} />
           </div>

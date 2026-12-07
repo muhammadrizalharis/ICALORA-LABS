@@ -5,6 +5,7 @@ import { useCallback, useEffect, useState } from "react";
 import { API_BASE } from "@/lib/api";
 import { getFeature } from "@/lib/features";
 import { useAuth } from "@/lib/auth";
+import { ExpiredChip, ScoreChip, type HistorySummary } from "@/components/HistoryBadges";
 
 interface HistoryItem {
   id: number;
@@ -12,6 +13,9 @@ interface HistoryItem {
   title: string | null;
   input_preview: string | null;
   created_at: string | null;
+  summary?: HistorySummary | null;
+  filename?: string | null;
+  expired?: boolean;
 }
 
 function fmtDate(iso: string | null): string {
@@ -75,7 +79,7 @@ export default function HistoryList({ tool }: { tool?: string }) {
   const filtered = items.filter((it) => {
     if (toolFilter && it.tool !== toolFilter) return false;
     if (q) {
-      const hay = `${it.title ?? ""} ${it.input_preview ?? ""} ${
+      const hay = `${it.title ?? ""} ${it.filename ?? ""} ${it.input_preview ?? ""} ${
         getFeature(it.tool)?.name ?? it.tool
       }`.toLowerCase();
       if (!hay.includes(q)) return false;
@@ -86,7 +90,8 @@ export default function HistoryList({ tool }: { tool?: string }) {
   return (
     <div className="space-y-3">
       <p className="text-xs text-neutral-400">
-        Hasil tersimpan maksimal {historyRetentionDays} hari, lalu dihapus otomatis dari server.
+        Berkas & isi hasil disimpan maksimal {historyRetentionDays} hari lalu dihapus otomatis;
+        ringkasan (judul, skor, tanggal) tetap tercatat.
       </p>
       {showFilters && (
         <div className="flex flex-col gap-2 sm:flex-row">
@@ -129,7 +134,14 @@ export default function HistoryList({ tool }: { tool?: string }) {
                   <span className="rounded-full border border-c px-2 py-0.5 text-[10px] text-neutral-400">
                     {f?.name ?? it.tool}
                   </span>
+                  <ScoreChip summary={it.summary} />
+                  {it.expired && <ExpiredChip />}
                 </div>
+                {it.filename && (
+                  <p className="mt-1 truncate text-xs text-neutral-500 dark:text-neutral-400">
+                    {it.filename}
+                  </p>
+                )}
                 {it.input_preview && (
                   <p className="mt-1 line-clamp-2 text-xs text-neutral-500 dark:text-neutral-400">
                     {it.input_preview}
