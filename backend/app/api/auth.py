@@ -298,7 +298,7 @@ def history(request: Request, tool: str | None = None, limit: int = 50) -> dict:
 
 @router.get("/history/{item_id}")
 def history_item(item_id: int, user: dict = Depends(current_user)) -> dict:  # noqa: B008
-    item = svc.get_history_item(user["id"], item_id)
+    item = svc.get_history_item(user["id"], item_id, include_expired=True)
     if not item:
         raise HTTPException(status_code=404, detail="Riwayat tidak ditemukan.")
     return item
