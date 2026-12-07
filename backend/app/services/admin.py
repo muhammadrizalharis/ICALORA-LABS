@@ -490,9 +490,11 @@ def list_audit(limit: int = 100) -> list[dict]:
 def delete_user(user_id: int) -> bool:
     """Hapus user beserta riwayat & berkasnya."""
     ensure_settings_schema()
+    auth_svc.ensure_usage_schema()
     with engine.begin() as c:
         c.execute(text("DELETE FROM tool_file WHERE user_id = :id"), {"id": user_id})
         c.execute(text("DELETE FROM tool_history WHERE user_id = :id"), {"id": user_id})
+        c.execute(text("DELETE FROM tool_usage WHERE user_id = :id"), {"id": user_id})
         res = c.execute(text("DELETE FROM users WHERE id = :id"), {"id": user_id})
     return bool(res.rowcount)
 
@@ -511,7 +513,7 @@ def count_users() -> dict[str, int]:
 
 
 # ---------------------------------------------------------------------------
-# Analitik Super Admin: agregasi pemakaian dari tool_history / tool_job / users
+# Analitik Super Admin: agregasi pemakaian dari tool_usage / tool_job / users
 # ---------------------------------------------------------------------------
 
 def analytics_overview(days: int = 14) -> dict[str, Any]:
@@ -521,16 +523,17 @@ def analytics_overview(days: int = 14) -> dict[str, Any]:
     privasi terjaga. Semua angka dihitung di SQL (cepat, lintas seluruh data).
     """
     ensure_settings_schema()
+    auth_svc.ensure_usage_schema()
     days = max(1, min(90, int(days)))
     out: dict[str, Any] = {"days": days}
     with engine.connect() as c:
         # --- Kartu ringkasan ---
         out["totals"] = {
-            "runs": int(c.execute(text("SELECT count(*) FROM tool_history")).scalar() or 0),
+            "runs": int(c.execute(text("SELECT count(*) FROM tool_usage")).scalar() or 0),
             "runs_window": int(
                 c.execute(
                     text(
-                        "SELECT count(*) FROM tool_history "
+                        "SELECT count(*) FROM tool_usage "
                         "WHERE created_at >= now() - make_interval(days => :d)"
                     ),
                     {"d": days},
@@ -541,7 +544,7 @@ def analytics_overview(days: int = 14) -> dict[str, Any]:
             "active_users_window": int(
                 c.execute(
                     text(
-                        "SELECT count(DISTINCT user_id) FROM tool_history "
+                        "SELECT count(DISTINCT user_id) FROM tool_usage "
                         "WHERE created_at >= now() - make_interval(days => :d)"
                     ),
                     {"d": days},
@@ -568,7 +571,7 @@ def analytics_overview(days: int = 14) -> dict[str, Any]:
             {"tool": r[0], "count": int(r[1])}
             for r in c.execute(
                 text(
-                    "SELECT tool, count(*) c FROM tool_history "
+                    "SELECT tool, count(*) c FROM tool_usage "
                     "GROUP BY tool ORDER BY c DESC"
                 )
             )
@@ -581,7 +584,7 @@ def analytics_overview(days: int = 14) -> dict[str, Any]:
                 text(
                     "SELECT date_trunc('day', created_at)::date AS d, "
                     "       count(*) AS runs, count(DISTINCT user_id) AS users "
-                    "FROM tool_history "
+                    "FROM tool_usage "
                     "WHERE created_at >= now() - make_interval(days => :d) "
                     "GROUP BY d ORDER BY d"
                 ),
@@ -600,7 +603,7 @@ def analytics_overview(days: int = 14) -> dict[str, Any]:
             for r in c.execute(
                 text(
                     "SELECT h.user_id, u.email, u.name, count(*) AS runs "
-                    "FROM tool_history h LEFT JOIN users u ON u.id = h.user_id "
+                    "FROM tool_usage h LEFT JOIN users u ON u.id = h.user_id "
                     "WHERE h.created_at >= now() - make_interval(days => :d) "
                     "GROUP BY h.user_id, u.email, u.name "
                     "ORDER BY runs DESC LIMIT 10"
@@ -642,20 +645,23 @@ def recent_activity(limit: int = 50, tool: str | None = None) -> list[dict[str, 
     Berguna bagi super-admin untuk memantau penyalahgunaan / pola pemakaian.
     """
     ensure_settings_schema()
+    auth_svc.ensure_usage_schema()
     limit = max(1, min(200, int(limit)))
     clause = ""
     params: dict[str, Any] = {"lim": limit}
     if tool:
-        clause = "WHERE h.tool = :tool"
+        clause = "WHERE g.tool = :tool"
         params["tool"] = tool
     with engine.connect() as c:
         rows = c.execute(
             text(
-                "SELECT h.id, h.user_id, u.email, u.name, h.tool, h.title, "
-                "       h.input_preview, h.created_at "
-                "FROM tool_history h LEFT JOIN users u ON u.id = h.user_id "
+                # Pratinjau isi hanya ada selama riwayat belum terhapus retensi.
+                "SELECT g.id, g.user_id, u.email, u.name, g.tool, g.title, "
+                "       h.input_preview, g.created_at "
+                "FROM tool_usage g LEFT JOIN users u ON u.id = g.user_id "
+                "LEFT JOIN tool_history h ON h.id = g.history_id "
                 f"{clause} "
-                "ORDER BY h.created_at DESC LIMIT :lim"
+                "ORDER BY g.created_at DESC LIMIT :lim"
             ),
             params,
         )
