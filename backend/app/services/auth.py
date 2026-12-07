@@ -424,6 +424,62 @@ def ensure_file_schema() -> None:
     _FILE_SCHEMA_READY = True
 
 
+_USAGE_SCHEMA_READY = False
+
+
+def ensure_usage_schema() -> None:
+    """Log pemakaian tool berisi metadata saja (tanpa isi dokumen/hasil).
+
+    Riwayat (`tool_history`) dihapus setelah masa retensi demi privasi, tetapi
+    statistik panel admin harus tetap ada — maka analitik membaca tabel ini,
+    yang TIDAK ikut dibersihkan. Saat pertama dibuat, diisi dari riwayat yang
+    masih ada dan dari `tool_job` (job async yang selesai).
+    """
+    global _USAGE_SCHEMA_READY
+    if _USAGE_SCHEMA_READY:
+        return
+    with engine.begin() as c:
+        fresh = c.execute(text("SELECT to_regclass('public.tool_usage') IS NULL")).scalar()
+        c.execute(
+            text(
+                """
+                CREATE TABLE IF NOT EXISTS tool_usage (
+                    id          bigserial PRIMARY KEY,
+                    user_id     bigint,
+                    tool        text NOT NULL,
+                    title       text,
+                    history_id  bigint,
+                    created_at  timestamptz NOT NULL DEFAULT now()
+                )
+                """
+            )
+        )
+        c.execute(
+            text("CREATE INDEX IF NOT EXISTS idx_tool_usage_created ON tool_usage(created_at DESC)")
+        )
+        c.execute(
+            text("CREATE INDEX IF NOT EXISTS idx_tool_usage_user ON tool_usage(user_id)")
+        )
+        if fresh:
+            c.execute(
+                text(
+                    "INSERT INTO tool_usage (user_id, tool, title, history_id, created_at) "
+                    "SELECT user_id, tool, title, id, created_at FROM tool_history"
+                )
+            )
+            if c.execute(text("SELECT to_regclass('public.tool_job') IS NOT NULL")).scalar():
+                c.execute(
+                    text(
+                        "INSERT INTO tool_usage (user_id, tool, title, history_id, created_at) "
+                        "SELECT j.user_id, j.tool, left(j.title, 200), j.history_id, j.created_at "
+                        "FROM tool_job j WHERE j.status = 'done' AND (j.history_id IS NULL "
+                        "OR NOT EXISTS (SELECT 1 FROM tool_usage u "
+                        "WHERE u.history_id = j.history_id))"
+                    )
+                )
+    _USAGE_SCHEMA_READY = True
+
+
 def _bounded_json(result: dict, max_chars: int = 1_500_000) -> str:
     """Serialisasi hasil ke JSON yang DIJAMIN valid dan terbatas ukurannya.
 
@@ -470,6 +526,7 @@ def _bounded_json(result: dict, max_chars: int = 1_500_000) -> str:
 def record_history(
     user_id: int, tool: str, title: str, input_preview: str, result: dict
 ) -> int | None:
+    ensure_usage_schema()
     with engine.begin() as c:
         row = c.execute(
             text(
@@ -487,6 +544,18 @@ def record_history(
                 "res": _bounded_json(result),
             },
         ).first()
+        c.execute(
+            text(
+                "INSERT INTO tool_usage (user_id, tool, title, history_id) "
+                "VALUES (:uid, :tool, :title, :hid)"
+            ),
+            {
+                "uid": user_id,
+                "tool": tool,
+                "title": title[:200] if title else None,
+                "hid": int(row.id) if row else None,
+            },
+        )
     try:
         purge_expired_history()
     except Exception:  # noqa: BLE001, S110
