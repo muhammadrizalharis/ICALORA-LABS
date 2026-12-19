@@ -17,6 +17,7 @@ from app.services import admin as admin_svc
 from app.services import auth as svc
 from app.services import billing as billing_svc
 from app.services import email as email_svc
+from app.services import login_guard as guard
 
 settings = get_settings()
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -24,6 +25,7 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 class AdminLoginIn(BaseModel):
     password: str
+    otp: str = ""
 
 
 class AdminPasswordIn(BaseModel):
@@ -129,6 +131,7 @@ def me(request: Request) -> dict:
         "user": user,
         "google_enabled": bool(settings.google_client_id and settings.google_client_secret),
         "admin_enabled": svc.admin_configured(),
+        "admin_totp_required": guard.admin_totp_enabled(),
         "password_login_enabled": True,
         "email_enabled": email_svc.smtp_configured(),
         "history_retention_days": settings.history_retention_days,
@@ -144,11 +147,17 @@ def me(request: Request) -> dict:
 
 
 @router.post("/login")
-def password_login(body: PasswordLoginIn, response: Response) -> dict:
-    """Login dengan email + kata sandi (alternatif Google)."""
+def password_login(body: PasswordLoginIn, request: Request, response: Response) -> dict:
+    """Login email + kata sandi (alternatif Google). Kegagalan dibatasi per IP & per email."""
+    ip = guard.client_ip(request)
+    email_key = body.email.strip().lower()
+    guard.check((guard.LOGIN_PER_IP, ip), (guard.LOGIN_PER_EMAIL, email_key))
     user = svc.verify_user_login(body.email.strip(), body.password)
     if not user:
+        guard.LOGIN_PER_IP.fail(ip)
+        guard.LOGIN_PER_EMAIL.fail(email_key)
         raise HTTPException(status_code=401, detail="Email atau kata sandi salah.")
+    guard.LOGIN_PER_EMAIL.reset(email_key)
     _set_session(response, user["id"])
     return {"ok": True, "user": user}
 
@@ -182,12 +191,23 @@ async def reset_password(request: Request) -> dict:
 
 
 @router.post("/admin-login")
-def admin_login(body: AdminLoginIn, response: Response) -> dict:
-    """Login super admin melalui kata sandi privat (tanpa Google)."""
+def admin_login(body: AdminLoginIn, request: Request, response: Response) -> dict:
+    """Login super admin: kata sandi privat (+ kode TOTP bila ADMIN_TOTP_SECRET diisi).
+    Kegagalan dibatasi per IP dan gabungan semua IP."""
     if not svc.admin_configured():
         raise HTTPException(status_code=503, detail="Super admin belum dikonfigurasi.")
-    if not svc.verify_admin_password(body.password):
-        raise HTTPException(status_code=401, detail="Kata sandi admin salah.")
+    ip = guard.client_ip(request)
+    guard.check((guard.ADMIN_PER_IP, ip), (guard.ADMIN_ALL, "admin"))
+    totp = guard.admin_totp_enabled()
+    ok = svc.verify_admin_password(body.password)
+    if ok and totp:
+        ok = guard.verify_admin_otp(body.otp)
+    if not ok:
+        guard.ADMIN_PER_IP.fail(ip)
+        guard.ADMIN_ALL.fail("admin")
+        detail = "Kata sandi atau kode 2FA salah." if totp else "Kata sandi admin salah."
+        raise HTTPException(status_code=401, detail=detail)
+    guard.ADMIN_PER_IP.reset(ip)
     user = svc.upsert_admin_user()
     _set_session(response, user["id"])
     return {"ok": True, "user": user}

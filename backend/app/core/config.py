@@ -7,6 +7,19 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Nilai bawaan kode (publik). WAJIB diganti di produksi lewat SESSION_SECRET.
 DEFAULT_SESSION_SECRET = "icalora-dev-secret-change-me"  # noqa: S105
+MIN_SESSION_SECRET_LEN = 32
+
+
+def session_secret_problem(secret: str) -> str | None:
+    """Alasan SESSION_SECRET tidak aman, atau None.
+
+    Secret lemah = cookie sesi & token internal bot bisa dipalsukan.
+    """
+    if not secret or secret == DEFAULT_SESSION_SECRET:
+        return "SESSION_SECRET kosong atau masih nilai bawaan publik"
+    if len(secret) < MIN_SESSION_SECRET_LEN:
+        return f"SESSION_SECRET terlalu pendek (minimal {MIN_SESSION_SECRET_LEN} karakter)"
+    return None
 
 
 class Settings(BaseSettings):
@@ -97,6 +110,8 @@ class Settings(BaseSettings):
     admin_password: str = Field(default="")
     admin_email: str = Field(default="admin@icalora-labs.local")
     admin_name: str = Field(default="Super Admin")
+    # Rahasia TOTP (base32, RFC 6238) untuk 2FA login Super Admin. Kosong = 2FA mati.
+    admin_totp_secret: str = Field(default="")
     # Batas token yang boleh diberikan admin BIASA dalam satu kali pemberian
     # (Super Admin tanpa batas). Pagar agar akun admin biasa yang bocor tak bisa
     # membagikan saldo tak terbatas.

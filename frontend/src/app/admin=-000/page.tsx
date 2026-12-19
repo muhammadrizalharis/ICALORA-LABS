@@ -27,7 +27,7 @@ import {
 } from "@/lib/admin";
 
 export default function AdminPage() {
-  const { user, loading, adminEnabled, adminLogin } = useAuth();
+  const { user, loading, adminEnabled, adminTotpRequired, adminLogin } = useAuth();
   // Super Admin (tunggal) atau admin biasa boleh membuka panel; isinya dibedakan per peran.
   const canOpen = Boolean(user?.is_admin || user?.is_staff);
 
@@ -39,7 +39,13 @@ export default function AdminPage() {
     );
   }
   if (!canOpen) {
-    return <AdminLogin adminEnabled={adminEnabled} adminLogin={adminLogin} />;
+    return (
+      <AdminLogin
+        adminEnabled={adminEnabled}
+        adminTotpRequired={adminTotpRequired}
+        adminLogin={adminLogin}
+      />
+    );
   }
   return <AdminPanel />;
 }
@@ -48,12 +54,15 @@ export default function AdminPage() {
 
 function AdminLogin({
   adminEnabled,
+  adminTotpRequired,
   adminLogin,
 }: {
   adminEnabled: boolean;
-  adminLogin: (p: string) => Promise<boolean>;
+  adminTotpRequired: boolean;
+  adminLogin: (p: string, otp?: string) => Promise<string | null>;
 }) {
   const [password, setPassword] = useState("");
+  const [otp, setOtp] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -62,8 +71,11 @@ function AdminLogin({
     setError("");
     setBusy(true);
     try {
-      const ok = await adminLogin(password);
-      if (!ok) setError("Kata sandi salah atau super admin belum dikonfigurasi.");
+      const err = await adminLogin(password, adminTotpRequired ? otp : "");
+      if (err) {
+        setError(err);
+        setOtp("");
+      }
     } catch {
       setError("Gagal menghubungi server.");
     } finally {
@@ -81,7 +93,8 @@ function AdminLogin({
           Masuk Super Admin
         </h1>
         <p className="mt-2 text-center text-sm text-neutral-500 dark:text-neutral-400">
-          Halaman privat. Masukkan kata sandi admin untuk melanjutkan.
+          Halaman privat. Masukkan kata sandi admin{adminTotpRequired ? " dan kode 2FA" : ""} untuk
+          melanjutkan.
         </p>
         <p className="mt-1 text-center text-xs text-neutral-400">
           Admin biasa: masuk dulu lewat halaman{" "}
@@ -105,10 +118,23 @@ function AdminLogin({
               autoComplete="current-password"
               className="w-full rounded-lg border border-c surface-2 px-4 py-3 text-sm outline-none focus:border-[color:var(--brand)]"
             />
+            {adminTotpRequired && (
+              <input
+                type="text"
+                inputMode="numeric"
+                pattern="[0-9]{6}"
+                maxLength={6}
+                value={otp}
+                onChange={(e) => setOtp(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                placeholder="Kode 2FA (6 digit dari aplikasi authenticator)"
+                autoComplete="one-time-code"
+                className="w-full rounded-lg border border-c surface-2 px-4 py-3 text-sm tracking-widest outline-none focus:border-[color:var(--brand)]"
+              />
+            )}
             {error && <div className="text-xs text-red-500">{error}</div>}
             <button
               type="submit"
-              disabled={busy || !password}
+              disabled={busy || !password || (adminTotpRequired && otp.length !== 6)}
               className="w-full rounded-lg bg-[color:var(--brand)] px-4 py-3 text-sm font-medium text-white disabled:opacity-50"
             >
               {busy ? "Memeriksa…" : "Masuk"}

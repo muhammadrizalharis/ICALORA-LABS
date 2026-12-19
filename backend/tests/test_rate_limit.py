@@ -32,9 +32,14 @@ def test_client_identity_prefers_user_id():
     assert tools._client_identity(req, {"id": 7}) == "u:7"
 
 
-def test_client_identity_uses_forwarded_ip_for_anon():
-    req = _FakeRequest(headers={"x-forwarded-for": "198.51.100.4, 10.0.0.1"})
-    assert tools._client_identity(req, None) == "ip:198.51.100.4"
+def test_client_identity_uses_cloudflare_ip_for_anon_and_ignores_xff():
+    req = _FakeRequest(
+        headers={"x-forwarded-for": "198.51.100.4, 10.0.0.1", "cf-connecting-ip": "192.0.2.7"}
+    )
+    assert tools._client_identity(req, None) == "ip:192.0.2.7"
+    # Tanpa header Cloudflare: alamat soket, bukan X-Forwarded-For (bisa dipalsukan klien).
+    req = _FakeRequest(headers={"x-forwarded-for": "198.51.100.4"})
+    assert tools._client_identity(req, None) == "ip:203.0.113.9"
 
 
 def test_rate_limit_disabled_is_noop(monkeypatch):

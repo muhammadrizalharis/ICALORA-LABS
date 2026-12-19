@@ -2,6 +2,16 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def _reset_login_guard():
+    """Batas percobaan login & anti-replay TOTP disimpan di memori proses; mulai bersih tiap uji."""
+    from app.services import login_guard
+
+    login_guard.reset_all()
+    yield
+    login_guard.reset_all()
+
+
+@pytest.fixture(autouse=True)
 def _no_history_writes(monkeypatch):
     """Uji endpoint tidak boleh menulis riwayat ke database sungguhan."""
     from app.api import tools

@@ -55,6 +55,7 @@ from app.services.llm.tasks import (
     reader_reactions,
     rewrite,
 )
+from app.services.login_guard import client_ip
 from app.services.plagiarism import check_plagiarism, embed_query_vectors
 from app.services.plagiarism.online import (
     BUDGET_FLAG,
@@ -203,11 +204,8 @@ _RL_HITS: dict[str, deque[float]] = defaultdict(deque)
 def _client_identity(request: Request, user: dict | None) -> str:
     if user and user.get("id") is not None:
         return f"u:{user['id']}"
-    xff = request.headers.get("x-forwarded-for", "")
-    ip = xff.split(",")[0].strip() if xff else (
-        request.client.host if request.client else "?"
-    )
-    return f"ip:{ip}"
+    # X-Forwarded-For bisa dipalsukan klien (diteruskan apa adanya oleh proxy frontend).
+    return f"ip:{client_ip(request)}"
 
 
 def _enforce_rate_limit(request: Request, user: dict | None) -> None:

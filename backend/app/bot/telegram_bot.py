@@ -9,7 +9,8 @@ Perintah:
   /cek, /grammar, /parafrase, /humanize, /hitung  — fitur teks
   /status  — status lengkap (API, infra, web-search, korpus)
   /ping    — cek bot & backend hidup
-  /services, /restart, /logs, /ingest, /backup  — admin (wajib secret)
+  /services, /ingest, /backup  — admin (wajib secret)
+  /restart, /logs  — DIMATIKAN: bot sengaja tidak punya akses Docker (audit keamanan)
   /start, /help, /whoami
 
 Jalankan:
@@ -19,7 +20,6 @@ Jalankan:
 from __future__ import annotations
 
 import html
-import os
 import subprocess
 import threading
 import time
@@ -27,7 +27,7 @@ from pathlib import Path
 
 import httpx
 
-from app.core.config import get_settings
+from app.core.config import get_settings, session_secret_problem
 
 settings = get_settings()
 API = settings.backend_base_url.rstrip("/")
@@ -48,37 +48,16 @@ _HELP = (
     "<b>Admin (wajib secret):</b>\n"
     "/backup &lt;secret&gt; — backup DB ke Drive\n"
     "/services &lt;secret&gt; — status semua layanan\n"
-    "/restart &lt;secret&gt; &lt;layanan&gt; — restart layanan\n"
-    "/ingest &lt;secret&gt; &lt;openalex|pmc|embed&gt; &lt;start|stop|restart|status&gt;\n"
-    "/logs &lt;secret&gt; &lt;layanan&gt; — 20 baris log terakhir\n\n"
-    "layanan: backend, frontend, bot, redis, storage, all"
+    "/ingest &lt;secret&gt; &lt;openalex|pmc|embed&gt; &lt;start|stop|restart|status&gt;\n\n"
+    "/restart &amp; /logs dimatikan (bot tanpa akses Docker); lakukan lewat server."
 )
 
-# Nama ramah -> kontainer Docker (deploy utama). Fallback systemd memakai nama
-# unit yang sama (icalora-backend.service, dst.) bila Docker tak tersedia.
-_UNITS = {
-    "backend": "icalora-backend",
-    "frontend": "icalora-frontend",
-    "bot": "icalora-bot",
-    "redis": "icalora-redis",
-    "storage": "icalora-seaweedfs",
-}
 # Unit ingest (korpus) — berjalan sebagai systemd one-shot di host, bukan kontainer.
 _INGEST_UNITS = {
     "openalex": "icalora-ingest-openalex",
     "pmc": "icalora-ingest-pmc",
     "embed": "icalora-ingest-embed",
 }
-_LOG_FILES = {
-    "backend": "service_backend.log",
-    "frontend": "service_frontend.log",
-    "bot": "service_bot.log",
-    "openalex": "ingest_openalex.log",
-    "pmc": "ingest_pmc.log",
-    "embed": "ingest_embed.log",
-}
-_LOGDIR = ROOT / "backend" / ".logs"
-_DOCKER_SOCK = "/var/run/docker.sock"
 
 
 def _allowed() -> set[int]:
@@ -294,84 +273,38 @@ def _systemctl(*args: str) -> str:
         return f"Gagal systemctl: {exc}"
 
 
-def _docker_available() -> bool:
-    return os.path.exists(_DOCKER_SOCK)
+_FRONTEND_URL = settings.frontend_base_url.rstrip("/")
+_NO_DOCKER_MSG = (
+    "Perintah ini dimatikan demi keamanan: bot tidak lagi punya akses Docker "
+    "(docker.sock setara root server). Restart/log dilakukan admin di server."
+)
 
 
-def _docker_api(method: str, path: str, *, stream: bool = False):
-    """Panggil Docker Engine API lewat unix socket (tanpa perlu CLI docker)."""
-    transport = httpx.HTTPTransport(uds=_DOCKER_SOCK)
-    with httpx.Client(transport=transport, base_url="http://docker", timeout=30) as client:
-        r = client.request(method, path)
-        r.raise_for_status()
-        return r.content if stream else r
-
-
-def _docker_list() -> dict[str, dict]:
-    """Peta nama kontainer -> {state, status} untuk semua kontainer ICALORA."""
-    out: dict[str, dict] = {}
+def _probe(url: str) -> tuple[bool, str]:
     try:
-        r = _docker_api("GET", "/containers/json?all=1")
-        for c in r.json():
-            for raw in c.get("Names", []):
-                name = raw.lstrip("/")
-                out[name] = {"state": c.get("State", "?"), "status": c.get("Status", "")}
+        r = httpx.get(url, timeout=10, follow_redirects=False)
+        return r.status_code < 500, f"HTTP {r.status_code}"
     except Exception as exc:  # noqa: BLE001
-        out["_error"] = {"state": "error", "status": str(exc)}
-    return out
+        return False, str(exc)[:60]
 
 
 def _services_status() -> str:
-    lines = ["<b>Status layanan:</b>"]
-    if _docker_available():
-        info = _docker_list()
-        if "_error" in info:
-            err = html.escape(info["_error"]["status"][:80])
-            lines.append(f"❌ Docker API error: <code>{err}</code>")
-            return "\n".join(lines)
-        for name, cname in _UNITS.items():
-            c = info.get(cname)
-            if not c:
-                lines.append(f"⚪ {name}: <code>tidak ada</code>")
-                continue
-            running = c["state"] == "running"
-            healthy = "unhealthy" not in c["status"]
-            mark = "✅" if (running and healthy) else ("⚠️" if running else "❌")
-            lines.append(f"{mark} {name}: <code>{html.escape(c['status'] or c['state'])}</code>")
-        return "\n".join(lines)
-    # Fallback systemd (deploy host)
-    for name, unit in {**_UNITS, **_INGEST_UNITS}.items():
-        state = _systemctl("is-active", unit).splitlines()[0] if unit else "?"
-        mark = "✅" if state == "active" else "⚠️"
-        lines.append(f"{mark} {name}: <code>{state}</code>")
+    """Status layanan lewat HTTP & /health/status backend (tanpa Docker API)."""
+    lines = ["<b>Status layanan:</b>", "✅ bot: menjawab"]
+    for name, url in (("backend", f"{API}/health"), ("frontend", _FRONTEND_URL)):
+        ok, info = _probe(url)
+        lines.append(f"{_mark(ok)} {name}: <code>{html.escape(info)}</code>")
+    try:
+        infra = _get("/health/status").get("infra", {}).get("services", {})
+        for key, label in (("postgres", "postgres"), ("redis", "redis"), ("s3", "storage")):
+            item = infra.get(key, {})
+            err = ""
+            if item.get("error"):
+                err = f": <code>{html.escape(str(item.get('error'))[:60])}</code>"
+            lines.append(f"{_mark(bool(item.get('ok')))} {label}{err}")
+    except Exception as exc:  # noqa: BLE001
+        lines.append(f"⚠️ infra tak terbaca: <code>{html.escape(str(exc)[:60])}</code>")
     return "\n".join(lines)
-
-
-def _restart_service(name: str) -> str:
-    name = name.lower().strip()
-    if name == "all":
-        targets = list(_UNITS.keys())
-    elif name in _UNITS:
-        targets = [name]
-    else:
-        return f"Layanan tidak dikenal: {html.escape(name)}"
-    # restart bot terakhir supaya balasan sempat terkirim
-    targets.sort(key=lambda n: n == "bot")
-    if _docker_available():
-        done, failed = [], []
-        for n in targets:
-            try:
-                _docker_api("POST", f"/containers/{_UNITS[n]}/restart?t=10")
-                done.append(n)
-            except Exception as exc:  # noqa: BLE001
-                failed.append(f"{n} ({str(exc)[:40]})")
-        msg = f"Restart terkirim: {', '.join(done)}" if done else "Tidak ada yang direstart."
-        if failed:
-            msg += f"\n⚠️ Gagal: {html.escape(', '.join(failed))}"
-        return msg
-    units = [_UNITS[n] for n in targets]
-    _systemctl("restart", *units)
-    return f"Restart dikirim: {html.escape(name)}"
 
 
 def _ingest_control(source: str, action: str) -> str:
@@ -391,48 +324,6 @@ def _ingest_control(source: str, action: str) -> str:
             "Ingest korpus dijalankan sebagai job host, bukan kontainer."
         )
     return f"ingest {source}: {action} dikirim."
-
-
-def _demux_docker_logs(data: bytes) -> str:
-    """Docker non-TTY logs memakai framing 8-byte header. Buang header, ambil payload."""
-    out = bytearray()
-    i, n = 0, len(data)
-    while i + 8 <= n:
-        size = int.from_bytes(data[i + 4 : i + 8], "big")
-        i += 8
-        out += data[i : i + size]
-        i += size
-    return out.decode("utf-8", "replace") if out else data.decode("utf-8", "replace")
-
-
-def _tail_log(name: str, lines: int = 20) -> str:
-    name = name.lower().strip()
-    if _docker_available() and name in _UNITS:
-        try:
-            raw = _docker_api(
-                "GET",
-                f"/containers/{_UNITS[name]}/logs?stdout=1&stderr=1&tail={lines}",
-                stream=True,
-            )
-            text = _demux_docker_logs(raw).strip() or "(log kosong)"
-            text = text[-3500:]
-            return f"<b>{name} (akhir {lines} baris):</b>\n<pre>{html.escape(text)}</pre>"
-        except Exception as exc:  # noqa: BLE001
-            return f"Gagal baca log docker: {html.escape(str(exc))}"
-    # Fallback file log (deploy host)
-    fname = _LOG_FILES.get(name)
-    if not fname:
-        return f"Layanan tidak dikenal: {html.escape(name)}"
-    path = _LOGDIR / fname
-    if not path.exists():
-        return f"Log belum ada: {fname}"
-    try:
-        with path.open("rb") as fh:
-            data = fh.readlines()[-lines:]
-        text = b"".join(data).decode("utf-8", "replace")
-        return f"<b>{name} (akhir {lines} baris):</b>\n<pre>{html.escape(text)}</pre>"
-    except Exception as exc:  # noqa: BLE001
-        return f"Gagal baca log: {html.escape(str(exc))}"
 
 
 def _check_secret(arg: str) -> tuple[bool, str]:
@@ -492,7 +383,11 @@ def _handle(chat_id: int, text: str, background: bool = False) -> None:
         return
 
     # ---- Perintah admin (wajib secret) ----
-    admin_cmds = {"backup", "services", "restart", "ingest", "logs"}
+    if cmd in ("restart", "logs"):
+        _send(chat_id, _NO_DOCKER_MSG)
+        return
+
+    admin_cmds = {"backup", "services", "ingest"}
     if cmd in admin_cmds:
         ok, rest = _check_secret(arg)
         if not ok:
@@ -502,22 +397,12 @@ def _handle(chat_id: int, text: str, background: bool = False) -> None:
             _send(chat_id, _run_backup())
         elif cmd == "services":
             _send(chat_id, _services_status())
-        elif cmd == "restart":
-            if not rest:
-                _send(chat_id, "Format: /restart &lt;secret&gt; &lt;layanan&gt;")
-            else:
-                _send(chat_id, _restart_service(rest.split()[0]))
         elif cmd == "ingest":
             parts = rest.split()
             if len(parts) < 2:
                 _send(chat_id, "Format: /ingest &lt;secret&gt; &lt;sumber&gt; &lt;aksi&gt;")
             else:
                 _send(chat_id, _ingest_control(parts[0], parts[1]))
-        elif cmd == "logs":
-            if not rest:
-                _send(chat_id, "Format: /logs &lt;secret&gt; &lt;layanan&gt;")
-            else:
-                _send(chat_id, _tail_log(rest.split()[0]))
         return
 
     if cmd == "status":
@@ -574,6 +459,11 @@ def _handle(chat_id: int, text: str, background: bool = False) -> None:
 
 
 def main() -> None:
+    problem = session_secret_problem(settings.session_secret)
+    if problem:
+        # Token internal bot diturunkan dari SESSION_SECRET; nilai bawaan bisa dipalsukan.
+        print(f"[bot] {problem} — berhenti.", flush=True)
+        raise SystemExit(1)
     if not settings.telegram_bot_token:
         print("[bot] TELEGRAM_BOT_TOKEN kosong — berhenti.", flush=True)
         return

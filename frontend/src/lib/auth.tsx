@@ -56,6 +56,8 @@ interface AuthState {
   user: User | null;
   googleEnabled: boolean;
   adminEnabled: boolean;
+  /** Login Super Admin juga meminta kode 2FA (TOTP). */
+  adminTotpRequired: boolean;
   emailEnabled: boolean;
   historyRetentionDays: number;
   maintenanceMode: boolean;
@@ -67,7 +69,8 @@ interface AuthState {
   packages: Packages | null;
   billing: Billing | null;
   refresh: () => Promise<void>;
-  adminLogin: (password: string) => Promise<boolean>;
+  /** null = berhasil; selain itu pesan galat dari server. */
+  adminLogin: (password: string, otp?: string) => Promise<string | null>;
   changeAdminPassword: (currentPassword: string, newPassword: string) => Promise<string | null>;
   passwordLogin: (email: string, password: string) => Promise<string | null>;
   resetPassword: () => Promise<ResetPasswordResult | null>;
@@ -81,6 +84,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [googleEnabled, setGoogleEnabled] = useState(false);
   const [adminEnabled, setAdminEnabled] = useState(false);
+  const [adminTotpRequired, setAdminTotpRequired] = useState(false);
   const [emailEnabled, setEmailEnabled] = useState(false);
   const [historyRetentionDays, setHistoryRetentionDays] = useState(3);
   const [maintenanceMode, setMaintenanceMode] = useState(false);
@@ -98,6 +102,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setUser(d.user);
       setGoogleEnabled(d.google_enabled);
       setAdminEnabled(d.admin_enabled);
+      setAdminTotpRequired(Boolean(d.admin_totp_required));
       setEmailEnabled(Boolean(d.email_enabled));
       if (typeof d.history_retention_days === "number")
         setHistoryRetentionDays(d.history_retention_days);
@@ -116,16 +121,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const adminLogin = useCallback(
-    async (password: string): Promise<boolean> => {
+    async (password: string, otp = ""): Promise<string | null> => {
       const res = await fetch(`${API_BASE}/auth/admin-login`, {
         method: "POST",
         credentials: "include",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ password }),
+        body: JSON.stringify({ password, otp }),
       });
-      if (!res.ok) return false;
-      await refresh();
-      return true;
+      if (res.ok) {
+        await refresh();
+        return null;
+      }
+      try {
+        const d = await res.json();
+        return typeof d?.detail === "string" ? d.detail : "Gagal masuk.";
+      } catch {
+        return "Gagal masuk.";
+      }
     },
     [refresh],
   );
@@ -211,7 +223,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   return (
     <AuthCtx.Provider
-      value={{ loading, user, googleEnabled, adminEnabled, emailEnabled, historyRetentionDays, maintenanceMode, tokenEnforcement, defaultToolCost, toolCosts, paymentInfo, packages, billing, refresh, adminLogin, changeAdminPassword, passwordLogin, resetPassword, logout }}
+      value={{ loading, user, googleEnabled, adminEnabled, adminTotpRequired, emailEnabled, historyRetentionDays, maintenanceMode, tokenEnforcement, defaultToolCost, toolCosts, paymentInfo, packages, billing, refresh, adminLogin, changeAdminPassword, passwordLogin, resetPassword, logout }}
     >
       {children}
     </AuthCtx.Provider>
