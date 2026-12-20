@@ -320,7 +320,7 @@ dibiarkan karena sebagian memuat riwayat lama; id 2 dipakai untuk uji.
 | `OPENALEX_ENABLED` | `true` | `false` = OpenAlex tidak dipanggil sama sekali |
 | `OPENALEX_SENTENCE_SEARCH` | `false` | Pencarian per-kalimat OpenAlex (boros kuota) |
 | `OLLAMA_KEEP_ALIVE` | `5m` | Model dilepas dari VRAM setelah idle |
-| `SESSION_SECRET` | acak 64 hex (sudah diset) | Jangan di-commit; mengganti = semua pengguna login ulang |
+| `SESSION_SECRET` | acak 64 hex (sudah diset) | Jangan di-commit; mengganti = semua pengguna login ulang. Untuk satu pengguna cukup cabut sesinya: `POST /auth/logout-all` (diri sendiri) atau `POST /auth/admin/users/{id}/revoke-sessions` (Super Admin); ganti/reset kata sandi juga mencabut sesi lama |
 
 ## Pemantauan
 

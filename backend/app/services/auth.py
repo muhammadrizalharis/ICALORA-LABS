@@ -65,12 +65,19 @@ def _sign(payload: dict) -> str:
     return f"{raw}.{sig}"
 
 
-def make_session_token(user_id: int) -> str:
+def make_session_token(user_id: int, session_version: int = 0) -> str:
+    """Token sesi bertanda tangan. Klaim "sv" = users.session_version saat token terbit."""
     exp = int(time.time()) + settings.session_ttl_days * 86400
-    return _sign({"uid": user_id, "exp": exp})
+    return _sign({"uid": user_id, "exp": exp, "sv": int(session_version)})
 
 
-def verify_session_token(token: str | None) -> int | None:
+def session_claims(token: str | None) -> tuple[int, int] | None:
+    """(uid, versi sesi) dari token yang tanda tangannya sah dan belum kedaluwarsa.
+
+    Token lama tanpa klaim "sv" (terbit sebelum fitur cabut sesi) dianggap versi 0, sama
+    dengan DEFAULT kolom users.session_version, jadi tidak ada yang ter-logout saat deploy.
+    Pencabutan (versi berbeda) dicek di get_user(..., session_version=...).
+    """
     if not token or "." not in token:
         return None
     raw, sig = token.rsplit(".", 1)
@@ -79,11 +86,44 @@ def verify_session_token(token: str | None) -> int | None:
         return None
     try:
         payload = json.loads(base64.urlsafe_b64decode(raw.encode()).decode())
+        if payload.get("exp", 0) < int(time.time()):
+            return None
+        return int(payload["uid"]), int(payload.get("sv", 0))
     except Exception:  # noqa: BLE001
         return None
-    if payload.get("exp", 0) < int(time.time()):
+
+
+def verify_session_token(token: str | None) -> int | None:
+    """uid dari token sah (tanda tangan & kedaluwarsa saja, tanpa cek pencabutan)."""
+    claims = session_claims(token)
+    return claims[0] if claims else None
+
+
+def session_user(token: str | None) -> dict | None:
+    """User pemilik token sesi yang sah, belum kedaluwarsa, dan belum dicabut."""
+    claims = session_claims(token)
+    if claims is None:
         return None
-    return int(payload.get("uid"))
+    uid, sv = claims
+    return get_user(uid, session_version=sv)
+
+
+def revoke_user_sessions(user_id: int) -> int | None:
+    """Cabut semua sesi login user (semua perangkat) dengan menaikkan users.session_version.
+
+    Token yang sudah terbit membawa versi lama sehingga ditolak. Mengembalikan versi baru,
+    atau None bila user tidak ada.
+    """
+    ensure_user_schema()
+    with engine.begin() as c:
+        r = c.execute(
+            text(
+                "UPDATE users SET session_version = session_version + 1 "
+                "WHERE id = :id RETURNING session_version"
+            ),
+            {"id": user_id},
+        ).first()
+    return int(r.session_version) if r else None
 
 
 def _row_to_user(r) -> dict:
@@ -98,6 +138,8 @@ def _row_to_user(r) -> dict:
         "is_staff": bool(getattr(r, "is_staff", False)),
         "role": user_role(r),
         "is_active": bool(getattr(r, "is_active", True)),
+        # Dipakai saat menerbitkan cookie sesi (klaim "sv").
+        "session_version": int(getattr(r, "session_version", 0) or 0),
     }
 
 
@@ -116,7 +158,8 @@ _user_schema_ready = False
 
 
 def ensure_user_schema() -> None:
-    """Pastikan kolom is_admin, admin_password_hash & password_hash ada (idempoten)."""
+    """Pastikan kolom is_admin, admin_password_hash, password_hash, is_active, is_staff &
+    session_version ada (idempoten; migrasi skema proyek ini berjalan saat runtime)."""
     global _user_schema_ready
     if _user_schema_ready:
         return
@@ -145,6 +188,14 @@ def ensure_user_schema() -> None:
                 "is_staff BOOLEAN NOT NULL DEFAULT FALSE"
             )
         )
+        # Versi sesi untuk cabut sesi per pengguna. DEFAULT 0 = token lama tanpa klaim "sv"
+        # tetap sah setelah deploy. PostgreSQL >= 11: hanya ubah metadata, tanpa rewrite tabel.
+        c.execute(
+            text(
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS "
+                "session_version INTEGER NOT NULL DEFAULT 0"
+            )
+        )
     _user_schema_ready = True
 
 
@@ -156,15 +207,23 @@ def generate_password(length: int = 12) -> str:
     return "".join(secrets.choice(alphabet) for _ in range(length))
 
 
-def set_user_password(user_id: int, password: str) -> None:
-    """Simpan hash kata sandi login untuk pengguna mana pun."""
+def set_user_password(user_id: int, password: str) -> int | None:
+    """Simpan hash kata sandi login untuk pengguna mana pun dan cabut semua sesinya.
+
+    Mengembalikan versi sesi baru (None bila user tidak ada) agar pemanggil bisa
+    menerbitkan ulang cookie perangkat yang sedang dipakai.
+    """
     ensure_user_schema()
     h = _hash_password(password)
     with engine.begin() as c:
-        c.execute(
-            text("UPDATE users SET password_hash = :h WHERE id = :id"),
+        r = c.execute(
+            text(
+                "UPDATE users SET password_hash = :h, session_version = session_version + 1 "
+                "WHERE id = :id RETURNING session_version"
+            ),
             {"h": h, "id": user_id},
-        )
+        ).first()
+    return int(r.session_version) if r else None
 
 
 def verify_user_login(email: str, password: str) -> dict | None:
@@ -176,7 +235,7 @@ def verify_user_login(email: str, password: str) -> dict | None:
         r = c.execute(
             text(
                 "SELECT id, email, name, picture, token_balance, is_demo, is_admin, is_staff, "
-                "COALESCE(is_active, TRUE) AS is_active, "
+                "COALESCE(is_active, TRUE) AS is_active, session_version, "
                 "password_hash FROM users WHERE lower(email) = lower(:email) "
                 "ORDER BY id LIMIT 1"
             ),
@@ -243,28 +302,41 @@ def verify_admin_password(password: str) -> bool:
 
 
 def set_admin_password(new_password: str) -> None:
-    """Simpan kata sandi admin baru (hash) di DB, menimpa nilai env."""
+    """Simpan kata sandi admin baru (hash) di DB, menimpa nilai env; sesi admin dicabut."""
     upsert_admin_user()
     h = _hash_password(new_password)
     with engine.begin() as c:
         c.execute(
-            text("UPDATE users SET admin_password_hash = :h WHERE email = :email"),
+            text(
+                "UPDATE users SET admin_password_hash = :h, "
+                "session_version = session_version + 1 WHERE email = :email"
+            ),
             {"h": h, "email": settings.admin_email},
         )
 
 
-def get_user(user_id: int) -> dict | None:
+def get_user(user_id: int, session_version: int | None = None) -> dict | None:
+    """Ambil user berdasarkan id.
+
+    Bila `session_version` diisi (klaim token sesi), user hanya dikembalikan jika sama
+    dengan users.session_version; token yang sudah dicabut ditolak. Cek ini menumpang
+    query primary key yang memang sudah berjalan tiap request (tanpa query tambahan).
+    """
     ensure_user_schema()
     with engine.connect() as c:
         r = c.execute(
             text(
                 "SELECT id, email, name, picture, token_balance, is_demo, is_admin, is_staff, "
-                "COALESCE(is_active, TRUE) AS is_active "
+                "COALESCE(is_active, TRUE) AS is_active, session_version "
                 "FROM users WHERE id = :id"
             ),
             {"id": user_id},
         ).first()
-    return _row_to_user(r) if r else None
+    if r is None:
+        return None
+    if session_version is not None and int(r.session_version) != int(session_version):
+        return None
+    return _row_to_user(r)
 
 
 def internal_service_token() -> str:
@@ -284,10 +356,8 @@ def is_internal_service_request(request) -> bool:
 
 
 def optional_user_from_request(request) -> dict | None:
-    """Ambil user dari cookie sesi jika ada (tanpa memaksa login)."""
-    token = request.cookies.get(settings.session_cookie)
-    uid = verify_session_token(token)
-    return get_user(uid) if uid else None
+    """Ambil user dari cookie sesi jika ada (tanpa memaksa login); sesi dicabut = None."""
+    return session_user(request.cookies.get(settings.session_cookie))
 
 
 class RegistrationClosed(Exception):
@@ -319,7 +389,8 @@ def upsert_google_user(sub: str, email: str, name: str, picture: str) -> dict:
                 ON CONFLICT (google_sub) DO UPDATE
                    SET email = EXCLUDED.email, name = EXCLUDED.name,
                        picture = EXCLUDED.picture, last_login_at = now()
-                RETURNING id, email, name, picture, token_balance, is_demo, is_admin, is_staff
+                RETURNING id, email, name, picture, token_balance, is_demo, is_admin, is_staff,
+                          session_version
                 """
             ),
             {"sub": sub, "email": email, "name": name, "picture": picture, "grant": grant},
@@ -330,12 +401,12 @@ def upsert_google_user(sub: str, email: str, name: str, picture: str) -> dict:
 def upsert_admin_user() -> dict:
     """Buat/ambil akun super admin tunggal (berdasarkan email admin)."""
     ensure_user_schema()
+    cols = "id, email, name, picture, token_balance, is_demo, is_admin, is_staff, session_version"
     with engine.begin() as c:
         r = c.execute(
             text(
                 "UPDATE users SET is_admin = TRUE, name = :name, last_login_at = now() "
-                "WHERE email = :email "
-                "RETURNING id, email, name, picture, token_balance, is_demo, is_admin, is_staff"
+                f"WHERE email = :email RETURNING {cols}"
             ),
             {"email": settings.admin_email, "name": settings.admin_name},
         ).first()
@@ -343,8 +414,7 @@ def upsert_admin_user() -> dict:
             r = c.execute(
                 text(
                     "INSERT INTO users (email, name, is_admin, last_login_at) "
-                    "VALUES (:email, :name, TRUE, now()) "
-                    "RETURNING id, email, name, picture, token_balance, is_demo, is_admin, is_staff"
+                    f"VALUES (:email, :name, TRUE, now()) RETURNING {cols}"
                 ),
                 {"email": settings.admin_email, "name": settings.admin_name},
             ).first()

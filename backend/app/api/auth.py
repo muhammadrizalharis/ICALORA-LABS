@@ -73,10 +73,11 @@ GOOGLE_TOKEN = "https://oauth2.googleapis.com/token"  # noqa: S105
 GOOGLE_USERINFO = "https://openidconnect.googleapis.com/v1/userinfo"
 
 
-def _set_session(resp: Response, user_id: int) -> None:
+def _set_session(resp: Response, user_id: int, session_version: int = 0) -> None:
+    """Pasang cookie sesi; `session_version` = users.session_version saat ini (klaim "sv")."""
     resp.set_cookie(
         key=settings.session_cookie,
-        value=svc.make_session_token(user_id),
+        value=svc.make_session_token(user_id, session_version),
         max_age=settings.session_ttl_days * 86400,
         httponly=True,
         samesite="lax",
@@ -85,11 +86,12 @@ def _set_session(resp: Response, user_id: int) -> None:
 
 
 def current_user(request: Request) -> dict:
-    token = request.cookies.get(settings.session_cookie)
-    uid = svc.verify_session_token(token)
-    if not uid:
+    claims = svc.session_claims(request.cookies.get(settings.session_cookie))
+    if not claims:
         raise HTTPException(status_code=401, detail="Belum login.")
-    user = svc.get_user(uid)
+    uid, sv = claims
+    # None juga bila sesi sudah dicabut (versi sesi di token != versi tersimpan).
+    user = svc.get_user(uid, session_version=sv)
     if not user:
         raise HTTPException(status_code=401, detail="Sesi tidak valid.")
     if not user.get("is_active", True) and not user.get("is_admin"):
@@ -98,9 +100,7 @@ def current_user(request: Request) -> dict:
 
 
 def optional_user(request: Request) -> dict | None:
-    token = request.cookies.get(settings.session_cookie)
-    uid = svc.verify_session_token(token)
-    user = svc.get_user(uid) if uid else None
+    user = svc.session_user(request.cookies.get(settings.session_cookie))
     if user and not user.get("is_active", True) and not user.get("is_admin"):
         return None
     return user
@@ -158,16 +158,20 @@ def password_login(body: PasswordLoginIn, request: Request, response: Response) 
         guard.LOGIN_PER_EMAIL.fail(email_key)
         raise HTTPException(status_code=401, detail="Email atau kata sandi salah.")
     guard.LOGIN_PER_EMAIL.reset(email_key)
-    _set_session(response, user["id"])
+    _set_session(response, user["id"], user.get("session_version", 0))
     return {"ok": True, "user": user}
 
 
 @router.post("/reset-password")
-async def reset_password(request: Request) -> dict:
-    """Buat kata sandi baru untuk pengguna aktif: tampil sekali + kirim email."""
+async def reset_password(request: Request, response: Response) -> dict:
+    """Buat kata sandi baru untuk pengguna aktif: tampil sekali + kirim email.
+
+    Semua sesi lama pengguna dicabut; perangkat ini tetap login dengan cookie baru."""
     user = current_user(request)
     new_pw = svc.generate_password(12)
-    svc.set_user_password(user["id"], new_pw)
+    sv = svc.set_user_password(user["id"], new_pw)
+    if sv is not None:
+        _set_session(response, user["id"], sv)
     emailed = False
     email_error: str | None = None
     to = user.get("email")
@@ -209,13 +213,15 @@ def admin_login(body: AdminLoginIn, request: Request, response: Response) -> dic
         raise HTTPException(status_code=401, detail=detail)
     guard.ADMIN_PER_IP.reset(ip)
     user = svc.upsert_admin_user()
-    _set_session(response, user["id"])
+    _set_session(response, user["id"], user.get("session_version", 0))
     return {"ok": True, "user": user}
 
 
 @router.post("/admin-password")
-def admin_password(body: AdminPasswordIn, request: Request) -> dict:
-    """Ubah kata sandi super admin (butuh sesi admin + kata sandi lama)."""
+def admin_password(body: AdminPasswordIn, request: Request, response: Response) -> dict:
+    """Ubah kata sandi super admin (butuh sesi admin + kata sandi lama).
+
+    Sesi admin di perangkat lain dicabut; perangkat ini tetap login dengan cookie baru."""
     user = current_user(request)
     if not user.get("is_admin"):
         raise HTTPException(status_code=403, detail="Hanya super admin.")
@@ -225,11 +231,23 @@ def admin_password(body: AdminPasswordIn, request: Request) -> dict:
     if len(new_pw) < 8:
         raise HTTPException(status_code=422, detail="Kata sandi baru minimal 8 karakter.")
     svc.set_admin_password(new_pw)
+    fresh = svc.get_user(user["id"])
+    if fresh:
+        _set_session(response, user["id"], fresh["session_version"])
     return {"ok": True}
 
 
 @router.post("/logout")
 def logout(response: Response) -> dict:
+    response.delete_cookie(settings.session_cookie, path="/")
+    return {"ok": True}
+
+
+@router.post("/logout-all")
+def logout_all(request: Request, response: Response) -> dict:
+    """Logout semua perangkat: cabut semua sesi pengguna ini, termasuk perangkat ini."""
+    user = current_user(request)
+    svc.revoke_user_sessions(user["id"])
     response.delete_cookie(settings.session_cookie, path="/")
     return {"ok": True}
 
@@ -304,7 +322,7 @@ def google_callback(
         except Exception:  # noqa: BLE001 - referral tak boleh menggagalkan login
             pass
     resp = RedirectResponse(f"{settings.frontend_base_url}/dashboard")
-    _set_session(resp, user["id"])
+    _set_session(resp, user["id"], user.get("session_version", 0))
     resp.delete_cookie("oauth_state", path="/")
     resp.delete_cookie("icalora_ref", path="/")
     return resp
@@ -470,15 +488,33 @@ def admin_user_history(
 
 
 @router.post("/admin/users/{user_id}/reset-password")
-def admin_reset_user_password(user_id: int, request: Request) -> dict:
+def admin_reset_user_password(user_id: int, request: Request, response: Response) -> dict:
+    """Kata sandi baru untuk pengguna; semua sesi login pengguna itu ikut dicabut."""
     admin = require_admin(request)
     target = admin_svc.get_admin_user(user_id)
     if not target:
         raise HTTPException(status_code=404, detail="Pengguna tidak ditemukan.")
     new_pw = svc.generate_password(12)
-    svc.set_user_password(user_id, new_pw)
+    sv = svc.set_user_password(user_id, new_pw)
+    if user_id == admin["id"] and sv is not None:
+        _set_session(response, user_id, sv)  # admin tetap login di perangkat ini
     admin_svc.record_audit(admin, "user.reset_password", target)
     return {"ok": True, "password": new_pw, "email": target.get("email")}
+
+
+@router.post("/admin/users/{user_id}/revoke-sessions")
+def admin_revoke_user_sessions(user_id: int, request: Request, response: Response) -> dict:
+    """Cabut semua sesi login pengguna (logout paksa di semua perangkat). Hanya Super Admin."""
+    admin = require_admin(request)
+    target = admin_svc.get_admin_user(user_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="Pengguna tidak ditemukan.")
+    if svc.revoke_user_sessions(user_id) is None:
+        raise HTTPException(status_code=404, detail="Pengguna tidak ditemukan.")
+    if user_id == admin["id"]:
+        response.delete_cookie(settings.session_cookie, path="/")
+    admin_svc.record_audit(admin, "user.revoke_sessions", target)
+    return {"ok": True, "user_id": user_id}
 
 
 @router.get("/admin/audit")
