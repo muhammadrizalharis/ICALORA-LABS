@@ -12,20 +12,20 @@ dependencies = [
     "psycopg[binary]>=3.1",
     "redis>=5.0",
     "boto3>=1.34",
-    "python-multipart>=0.0.9",
-    "pypdf>=5.0",
+    "python-multipart>=0.0.31",
+    "pypdf>=6.21.4",
     "python-docx>=1.1",
     "httpx>=0.27",
     "datasketch>=2.0",
     "zstandard>=0.22",
     "faster-whisper>=1.0",
-    "weasyprint>=60",
+    "weasyprint>=70",
     "pymupdf>=1.24",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=8.0",
+    "pytest>=9.0.3",
     "ruff>=0.6",
 ]
 

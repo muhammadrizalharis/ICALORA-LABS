@@ -67,8 +67,8 @@ export function collectErrors(page: Page): string[] {
 
 /** Fonts fully loaded and brand font applied (not a bare fallback). */
 export async function assertFontsLoaded(page: Page) {
-  await page.evaluate(() => (document as any).fonts.ready);
-  const status = await page.evaluate(() => (document as any).fonts.status);
+  await page.evaluate(() => document.fonts.ready);
+  const status = await page.evaluate(() => document.fonts.status);
   expect(status).toBe("loaded");
   const bodyFont = await page.evaluate(
     () => getComputedStyle(document.body).fontFamily,
