@@ -1,6 +1,6 @@
 # ICALORA-LABS backend (FastAPI/uvicorn) + bot Telegram.
 # Image tunggal dipakai dua service (backend & bot) dengan perintah berbeda.
-FROM python:3.10-slim AS base
+FROM python:3.12-slim AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -21,7 +21,8 @@ WORKDIR /app
 # Install dependency Python lebih dulu (layer cache) lalu kode.
 COPY pyproject.toml ./
 COPY app ./app
-RUN pip install --no-cache-dir .
+# pip bawaan image dinaikkan dulu ke versi yang sudah ditambal (>= 26.2).
+RUN pip install --no-cache-dir --upgrade "pip>=26.2" && pip install --no-cache-dir .
 
 # Buat folder log (dipakai beberapa modul) dan user non-root.
 RUN mkdir -p /app/.logs && useradd -m -u 10001 appuser && chown -R appuser /app

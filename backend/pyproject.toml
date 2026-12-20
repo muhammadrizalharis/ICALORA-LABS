@@ -2,13 +2,14 @@
 name = "icalora-labs-backend"
 version = "0.1.0"
 description = "ICALORA-LABS backend (FastAPI) by MRH INNOVEX"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
     "pydantic>=2.7",
     "pydantic-settings>=2.3",
-    "sqlalchemy>=2.0",
+    # <2.1: SQLAlchemy 2.1 (khusus Python >= 3.11) belum teruji terhadap DB live; naikkan terpisah.
+    "sqlalchemy>=2.0,<2.1",
     "psycopg[binary]>=3.1",
     "redis>=5.0",
     "boto3>=1.34",
@@ -19,8 +20,17 @@ dependencies = [
     "datasketch>=2.0",
     "zstandard>=0.22",
     "faster-whisper>=1.0",
+    # Transitif lewat faster-whisper: PyAV 19 menghapus argumen av.open(metadata_errors=...)
+    # yang dipakai faster-whisper 1.2.1 (decode audio gagal). Tetap di seri 17 seperti produksi.
+    "av>=11,<18",
     "weasyprint>=70",
-    "pymupdf>=1.24",
+    # <2: PyMuPDF 2.x (khusus Python >= 3.11) adalah versi mayor dan menarik paket baru
+    # (pymupdf-layout, pymupdf4llm) tanpa metadata lisensi; perlu ditinjau terpisah.
+    "pymupdf>=1.24,<2",
+    # Dependensi transitif (Pillow lewat weasyprint, filelock lewat huggingface-hub):
+    # batas bawah keamanan; versi perbaikannya butuh Python >= 3.11.
+    "pillow>=13.0.0",
+    "filelock>=4.3.0",
 ]
 
 [project.optional-dependencies]
@@ -31,10 +41,14 @@ dev = [
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "W", "UP", "B"]
+# Sementara: kode tetap kompatibel Python 3.10 karena unit systemd native (ingest &
+# rollback) masih memakai venv 3.10. Hapus setelah unit itu dimigrasikan, lalu
+# jalankan `ruff check --fix`.
+ignore = ["UP017", "UP041", "UP047"]
 
 [tool.ruff.lint.per-file-ignores]
 # Template HTML/CSS inline (f-string) dan baris log/JSON skrip training: membungkus baris

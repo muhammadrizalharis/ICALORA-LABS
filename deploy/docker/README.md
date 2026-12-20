@@ -50,6 +50,12 @@ docker compose -f docker-compose.app.yml down
 systemctl --user start icalora-backend icalora-bot icalora-frontend
 ```
 
+> Image backend memakai **Python 3.12** (`python:3.12-slim`). Venv native lama
+> (`backend/.venv`, Python 3.10) masih bisa menjalankan kode, tetapi tidak bisa
+> di-`pip install` ulang dari `pyproject.toml` (`requires-python >=3.12`).
+> Sebelum rebuild, tandai image lama sebagai cadangan rollback, mis.
+> `docker tag icalora-backend:latest icalora-backend:py310-rollback`.
+
 ## Hemat disk (opsional)
 Setelah yakin Docker stabil, salinan native lama bisa dibuang:
 - `backend/.venv/` (~950 MB) dan `frontend/node_modules/` (~690 MB)
