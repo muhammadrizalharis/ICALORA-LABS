@@ -2,6 +2,7 @@
 
 import { createContext, useCallback, useContext, useEffect, useState } from "react";
 import { API_BASE, BALANCE_EVENT } from "@/lib/api";
+import { deviceFpHeader } from "@/lib/deviceFp";
 
 export interface User {
   id: number;
@@ -125,7 +126,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const res = await fetch(`${API_BASE}/auth/admin-login`, {
         method: "POST",
         credentials: "include",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", ...(await deviceFpHeader()) },
         body: JSON.stringify({ password, otp }),
       });
       if (res.ok) {
@@ -166,7 +167,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const res = await fetch(`${API_BASE}/auth/login`, {
         method: "POST",
         credentials: "include",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", ...(await deviceFpHeader()) },
         body: JSON.stringify({ email, password }),
       });
       if (res.ok) {

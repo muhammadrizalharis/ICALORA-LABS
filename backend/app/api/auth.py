@@ -14,6 +14,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
+from app.core import seclog
 from app.core.config import get_settings
 from app.services import admin as admin_svc
 from app.services import auth as svc
@@ -137,6 +138,7 @@ def current_user(request: Request) -> dict:
     user = svc.get_user(uid, session_version=sv, token=token)
     if not user:
         raise HTTPException(status_code=401, detail="Sesi tidak valid.")
+    seclog.note_user(user)
     if not user.get("is_active", True) and not user.get("is_admin"):
         raise HTTPException(status_code=403, detail="Akun Anda dinonaktifkan.")
     return user
@@ -144,6 +146,7 @@ def current_user(request: Request) -> dict:
 
 def optional_user(request: Request) -> dict | None:
     user = svc.session_user(svc.session_token_from_request(request))
+    seclog.note_user(user)
     if user and not user.get("is_active", True) and not user.get("is_admin"):
         return None
     return user
@@ -194,14 +197,32 @@ def password_login(body: PasswordLoginIn, request: Request, response: Response) 
     """Login email + kata sandi (alternatif Google). Kegagalan dibatasi per IP & per email."""
     ip = guard.client_ip(request)
     email_key = body.email.strip().lower()
+    tried = seclog.tried_value(body.email, email=True)
+    seclog.set_fields(tried=tried, detail="login email")
     guard.check((guard.LOGIN_PER_IP, ip), (guard.LOGIN_PER_EMAIL, email_key))
-    user = svc.verify_user_login(body.email.strip(), body.password)
+    outcome: dict = {}
+    user = svc.verify_user_login(body.email.strip(), body.password, outcome)
     if not user:
         guard.LOGIN_PER_IP.fail(ip)
         guard.LOGIN_PER_EMAIL.fail(email_key)
+        attempt = max(guard.LOGIN_PER_IP.count(ip), guard.LOGIN_PER_EMAIL.count(email_key))
+        reason = outcome.get("reason", "bad_password")
+        if reason == "account_disabled":
+            seclog.event("ACCOUNT_DISABLED_LOGIN", reason=reason, attempt=attempt, risk="HIGH")
+        else:
+            seclog.event(
+                "FAILED_LOGIN", reason=reason, attempt=attempt, risk=seclog.login_risk(attempt)
+            )
+        if guard.LOGIN_PER_EMAIL.count(email_key) == guard.LOGIN_PER_EMAIL.limit:
+            seclog.extra(
+                "ACCOUNT_LOCKED", tried=tried, reason="too_many_failures", risk="HIGH",
+                detail="login email dikunci 15 menit",
+            )
         raise HTTPException(status_code=401, detail="Email atau kata sandi salah.")
     guard.LOGIN_PER_EMAIL.reset(email_key)
     _set_session(response, user["id"], user.get("session_version", 0))
+    seclog.note_user(user)
+    seclog.event("LOGIN_SUCCESS")
     return {"ok": True, "user": user}
 
 
@@ -217,6 +238,7 @@ async def reset_password(request: Request, response: Response) -> dict:
     sv = svc.set_user_password(user["id"], new_pw)
     if sv is not None:
         _set_session(response, user["id"], sv)
+    seclog.event("PASSWORD_CHANGED", detail="sandi baru dibuat sendiri; sesi lain dicabut")
     emailed = False
     email_error: str | None = None
     to = user.get("email")
@@ -258,6 +280,7 @@ def set_password_with_link(body: SetPasswordIn, request: Request) -> dict:
     uid = svc.consume_password_setup_token(body.token.strip(), new_pw)
     if uid is None:
         guard.LOGIN_PER_IP.fail(ip)
+        seclog.set_fields(reason="invalid_token", attempt=guard.LOGIN_PER_IP.count(ip))
         raise HTTPException(
             status_code=400,
             detail=(
@@ -266,6 +289,8 @@ def set_password_with_link(body: SetPasswordIn, request: Request) -> dict:
             ),
         )
     target = admin_svc.get_admin_user(uid)
+    seclog.note_user(target or {"id": uid})
+    seclog.event("PASSWORD_RESET_USED", detail="tautan atur-sandi sekali pakai")
     if target:
         admin_svc.record_audit(target, "user.password_set_via_link", target)
     return {"ok": True}
@@ -278,19 +303,44 @@ def admin_login(body: AdminLoginIn, request: Request, response: Response) -> dic
     if not svc.admin_configured():
         raise HTTPException(status_code=503, detail="Super admin belum dikonfigurasi.")
     ip = guard.client_ip(request)
+    seclog.set_fields(detail="superadmin")
     guard.check((guard.ADMIN_PER_IP, ip), (guard.ADMIN_ALL, "admin"))
     totp = guard.admin_totp_enabled()
     ok = svc.verify_admin_password(body.password)
+    mfa = None
     if ok and totp:
-        ok = guard.verify_admin_otp(body.otp)
+        mfa = guard.admin_otp_status(body.otp)
+        ok = mfa == "ok"
     if not ok:
         guard.ADMIN_PER_IP.fail(ip)
         guard.ADMIN_ALL.fail("admin")
+        attempt = guard.ADMIN_PER_IP.count(ip)
+        if mfa is not None:
+            # Sandi BENAR tetapi kode 2FA salah: tanda sandi Super Admin mungkin bocor.
+            seclog.event(
+                "MFA_FAILED", reason="mfa_replay" if mfa == "replay" else "mfa_invalid",
+                attempt=attempt, risk="HIGH" if attempt >= 3 else "MEDIUM",
+                detail="superadmin: sandi benar, kode 2FA salah",
+            )
+        else:
+            seclog.event(
+                "FAILED_LOGIN", reason="bad_password", attempt=attempt,
+                risk=seclog.login_risk(attempt), detail="superadmin",
+            )
+        if guard.ADMIN_ALL.count("admin") == guard.ADMIN_ALL.limit:
+            seclog.extra(
+                "ACCOUNT_LOCKED", reason="too_many_failures", risk="HIGH",
+                detail="login superadmin dikunci 15 menit (semua IP)",
+            )
         detail = "Kata sandi atau kode 2FA salah." if totp else "Kata sandi admin salah."
         raise HTTPException(status_code=401, detail=detail)
     guard.ADMIN_PER_IP.reset(ip)
     user = svc.upsert_admin_user()
     _set_session(response, user["id"], user.get("session_version", 0))
+    seclog.note_user({**user, "role": "super"})
+    if totp:
+        seclog.extra("MFA_SUCCESS", detail="superadmin TOTP")
+    seclog.event("LOGIN_SUCCESS", detail="superadmin" + (" + 2FA" if totp else ""))
     return {"ok": True, "user": user}
 
 
@@ -303,6 +353,10 @@ def admin_password(body: AdminPasswordIn, request: Request, response: Response) 
     if not user.get("is_admin"):
         raise HTTPException(status_code=403, detail="Hanya super admin.")
     if not svc.verify_admin_password(body.current_password):
+        seclog.event(
+            "FAILED_LOGIN", reason="bad_password", risk="MEDIUM",
+            detail="superadmin: sandi lama salah saat ubah sandi",
+        )
         raise HTTPException(status_code=401, detail="Kata sandi lama salah.")
     new_pw = (body.new_password or "").strip()
     if len(new_pw) < 8:
@@ -311,6 +365,7 @@ def admin_password(body: AdminPasswordIn, request: Request, response: Response) 
     fresh = svc.get_user(user["id"])
     if fresh:
         _set_session(response, user["id"], fresh["session_version"])
+    seclog.event("PASSWORD_CHANGED", detail="superadmin; sesi lain dicabut")
     return {"ok": True}
 
 
@@ -318,7 +373,10 @@ def admin_password(body: AdminPasswordIn, request: Request, response: Response) 
 def logout(request: Request, response: Response) -> dict:
     """Logout perangkat ini: token yang dikirim dicabut di server (bukan hanya cookie dihapus),
     jadi salinan cookie yang tercuri ikut tidak berlaku. Sesi di perangkat lain tetap."""
-    svc.revoke_session_token(svc.session_token_from_request(request))
+    token = svc.session_token_from_request(request)
+    claims = svc.session_claims(token)
+    seclog.event("LOGOUT", uid=claims[0] if claims else None)
+    svc.revoke_session_token(token)
     _clear_session(response)
     return {"ok": True}
 
@@ -329,6 +387,7 @@ def logout_all(request: Request, response: Response) -> dict:
     user = current_user(request)
     svc.revoke_user_sessions(user["id"])
     _clear_session(response)
+    seclog.event("SESSION_REVOKED", detail="logout semua perangkat")
     return {"ok": True}
 
 
@@ -406,6 +465,7 @@ def google_callback(
             picture=data.get("picture", ""),
         )
     except svc.RegistrationClosed:
+        seclog.event("ACCESS_DENIED", reason="registration_closed", detail="google")
         resp = RedirectResponse(f"{settings.frontend_base_url}/login?error=registration_closed")
         _clear_oauth_state(resp)
         return resp
@@ -416,6 +476,8 @@ def google_callback(
             pass
     resp = RedirectResponse(f"{settings.frontend_base_url}/dashboard")
     _set_session(resp, user["id"], user.get("session_version", 0))
+    seclog.note_user(user)
+    seclog.event("LOGIN_SUCCESS", detail="google")
     _clear_oauth_state(resp)
     resp.delete_cookie("icalora_ref", path="/")
     return resp
@@ -645,6 +707,7 @@ async def admin_reset_user_password(user_id: int, request: Request, response: Re
     sv = svc.clear_user_password(user_id)
     if sv is None:
         raise HTTPException(status_code=404, detail="Pengguna tidak ditemukan.")
+    seclog.event("PASSWORD_RESET_REQUESTED", detail=f"oleh admin untuk target_uid={user_id}")
     if user_id == admin["id"]:
         _set_session(response, user_id, sv)  # admin tetap login di perangkat ini
     ttl = max(1, int(settings.password_link_ttl_hours))
@@ -684,6 +747,7 @@ def admin_revoke_user_sessions(user_id: int, request: Request, response: Respons
         raise HTTPException(status_code=404, detail="Pengguna tidak ditemukan.")
     if svc.revoke_user_sessions(user_id) is None:
         raise HTTPException(status_code=404, detail="Pengguna tidak ditemukan.")
+    seclog.event("SESSION_REVOKED", detail=f"oleh admin untuk target_uid={user_id}")
     if user_id == admin["id"]:
         _clear_session(response)
     admin_svc.record_audit(admin, "user.revoke_sessions", target)

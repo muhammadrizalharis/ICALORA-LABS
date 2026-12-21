@@ -127,6 +127,13 @@ class Settings(BaseSettings):
     # Batas deteksi AI per akun per jam (anti "oracle"); 0 = tanpa batas. Super Admin bebas.
     ai_detect_rate_per_hour: int = Field(default=30)
     history_retention_days: int = Field(default=3)
+    # Log keamanan terpadu (JSON Lines, app/core/seclog.py): folder berkas harian
+    # icalora-YYYY-MM-DD.jsonl. Di Docker = bind-mount host ~/logs/keamanan/icalora. Kosong = mati.
+    security_log_dir: str = Field(default="/var/log/keamanan")
+    # Rahasia bersama proxy frontend -> backend (header x-icalora-proxy-auth, >= 16 karakter).
+    # Bila diisi, IP/port klien & request-id dari header hanya dipercaya dari proxy frontend
+    # (loopback + rahasia cocok). Kosong = perilaku lama (CF-Connecting-IP dipercaya).
+    icalora_proxy_secret: str = Field(default="")
     frontend_base_url: str = Field(default="http://localhost:58030")
     allow_demo_login: bool = Field(default=False)
     admin_password: str = Field(default="")

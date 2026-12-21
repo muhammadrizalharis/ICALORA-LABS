@@ -12,6 +12,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api import auth, features, health, ingest, tools
 from app.core.config import get_settings, session_secret_problem
+from app.core.seclog import SecurityLogMiddleware
 from app.core.security import SecurityMiddleware, request_id_of
 from app.services import login_guard
 from app.services.jobs import fail_orphaned_jobs
@@ -72,8 +73,10 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-# Ditambahkan terakhir = lapisan terluar: request-id + cek Origin sebelum CORS/rute.
+# Request-id + cek Origin sebelum CORS/rute.
 app.add_middleware(SecurityMiddleware)
+# Ditambahkan terakhir = lapisan terluar: IP klien tepercaya, request-id, log keamanan.
+app.add_middleware(SecurityLogMiddleware)
 
 
 @app.exception_handler(StarletteHTTPException)

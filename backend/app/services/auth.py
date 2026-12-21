@@ -20,6 +20,7 @@ from datetime import datetime, timedelta
 import zstandard
 from sqlalchemy import text
 
+from app.core import seclog
 from app.core.clients import engine
 from app.core.config import get_settings
 
@@ -443,12 +444,16 @@ def _dummy_password_check(password: str) -> None:
     _verify_password_hash(password, _DUMMY_HASH[0])
 
 
-def verify_user_login(email: str, password: str) -> dict | None:
+def verify_user_login(email: str, password: str, outcome: dict | None = None) -> dict | None:
     """Verifikasi login email+kata sandi; kembalikan user bila cocok.
 
     Hash berparameter lama di-hash ulang dengan parameter sekarang setelah login berhasil.
+    ``outcome`` (opsional) diisi alasan gagal untuk log keamanan: unknown_user, no_password,
+    account_disabled, bad_password, atau empty. Respons ke klien tetap sama untuk semua alasan.
     """
+    out = outcome if outcome is not None else {}
     if not email or not password:
+        out["reason"] = "empty"
         return None
     ensure_user_schema()
     with engine.connect() as c:
@@ -462,9 +467,15 @@ def verify_user_login(email: str, password: str) -> dict | None:
             {"email": email},
         ).first()
     if r is None or not r.password_hash or not bool(getattr(r, "is_active", True)):
+        out["reason"] = (
+            "unknown_user" if r is None
+            else "account_disabled" if not bool(getattr(r, "is_active", True))
+            else "no_password"
+        )
         _dummy_password_check(password)
         return None
     if not _verify_password_hash(password, r.password_hash):
+        out["reason"] = "bad_password"
         return None
     with engine.begin() as c:
         c.execute(text("UPDATE users SET last_login_at = now() WHERE id = :id"), {"id": r.id})
@@ -585,7 +596,9 @@ def is_internal_service_request(request) -> bool:
 
 def optional_user_from_request(request) -> dict | None:
     """Ambil user dari cookie sesi jika ada (tanpa memaksa login); sesi dicabut = None."""
-    return session_user(session_token_from_request(request))
+    user = session_user(session_token_from_request(request))
+    seclog.note_user(user)
+    return user
 
 
 class RegistrationClosed(Exception):
@@ -623,7 +636,10 @@ def upsert_google_user(sub: str, email: str, name: str, picture: str) -> dict:
             ),
             {"sub": sub, "email": email, "name": name, "picture": picture, "grant": grant},
         ).first()
-    return _row_to_user(r)
+    user = _row_to_user(r)
+    if existing is None:
+        seclog.extra("REGISTER", user=user.get("email"), uid=user.get("id"), detail="google")
+    return user
 
 
 def upsert_admin_user() -> dict:

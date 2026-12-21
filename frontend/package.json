@@ -5,8 +5,9 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
-    "start": "next start",
+    "start": "NODE_ENV=production node server.mjs",
     "lint": "eslint",
+    "test:unit": "node --test server/log-keamanan.test.mjs",
     "test:e2e": "e2e/run.sh"
   },
   "dependencies": {

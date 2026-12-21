@@ -13,6 +13,10 @@
 # - Rahasia dibaca dari backend/.env (TIDAK di-commit; lihat .gitignore). Kredensial SMTP
 #   (akun pengirim KHUSUS, bukan kotak surat pribadi/admin) hanya diterima backend; container
 #   bot menerima nilai kosong untuk semua rahasia yang tidak dipakainya.
+# - Log keamanan (docs/15-log-keamanan.md): backend & frontend (UID 10001) menulis berkas
+#   harian ke ${HOME}/logs/keamanan/icalora (buat dulu: pemilik 10001, grup pemilik, 2750).
+#   proxy.env (opsional, tidak di-commit, mode 600) berisi ICALORA_PROXY_SECRET bersama
+#   backend<->frontend: backend hanya memercayai IP klien yang diteruskan frontend.
 
 name: icalora-app
 
@@ -27,6 +31,12 @@ services:
     network_mode: host
     env_file:
       - ../../backend/.env
+      - path: ./proxy.env
+        required: false
+    environment:
+      SECURITY_LOG_DIR: /var/log/keamanan
+    volumes:
+      - ${HOME}/logs/keamanan/icalora:/var/log/keamanan
     command: ["uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "58010"]
     # CORE (api.core.ac.uk) di balik Cloudflare: dari VM ini IP default
     # (172.67.x) & IPv6 di-RESET, sedangkan edge 104.26.x andal (10/10 uji).
@@ -139,10 +149,18 @@ services:
     container_name: icalora-frontend
     restart: unless-stopped
     network_mode: host
+    env_file:
+      - path: ./proxy.env
+        required: false
     environment:
       NODE_ENV: production
       BACKEND_ORIGIN: http://127.0.0.1:58010
-    command: ["npx", "next", "start", "-p", "58030", "-H", "127.0.0.1"]
+      PORT: "58030"
+      HOSTNAME: 127.0.0.1
+      SECURITY_LOG_DIR: /var/log/keamanan
+    volumes:
+      - ${HOME}/logs/keamanan/icalora:/var/log/keamanan
+    command: ["node", "server.mjs"]
     depends_on:
       backend:
         condition: service_healthy

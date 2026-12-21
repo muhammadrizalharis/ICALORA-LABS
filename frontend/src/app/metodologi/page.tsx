@@ -35,6 +35,11 @@ const SECTIONS = [
     title: "Privasi & kedaulatan data",
     body: "Platform di-host sendiri (self-hosted) di server kami. Teks yang Anda periksa diproses secara lokal untuk analisis dan tidak dijual atau dibagikan ke pihak ketiga. Kami tidak menambahkan dokumen Anda ke korpus publik tanpa izin.",
   },
+  {
+    icon: "🛡️",
+    title: "Log keamanan",
+    body: "Untuk keamanan, kami mencatat alamat IP, port, waktu akses, jenis peramban, dan pengenal perangkat (cookie) selama 90 hari untuk mendeteksi dan menyelidiki penyalahgunaan. Data ini hanya diakses pengelola.",
+  },
 ];
 
 export default function MetodologiPage() {

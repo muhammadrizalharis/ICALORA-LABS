@@ -5,6 +5,9 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory=%h/ICALORA-LABS/backend
+# Log keamanan (buat dulu: install -d -m 750 ~/logs/keamanan/icalora).
+Environment=SECURITY_LOG_DIR=%h/logs/keamanan/icalora
+EnvironmentFile=-%h/ICALORA-LABS/deploy/docker/proxy.env
 ExecStart=%h/ICALORA-LABS/backend/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 58010
 Restart=always
 RestartSec=3

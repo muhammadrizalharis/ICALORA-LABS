@@ -8,7 +8,12 @@ WorkingDirectory=%h/ICALORA-LABS/frontend
 Environment=NODE_ENV=production
 Environment=NEXT_PUBLIC_API_BASE=http://127.0.0.1:58010
 Environment=PATH=%h/.nvm/versions/node/v22.23.4/bin:/usr/bin:/bin
-ExecStart=%h/.nvm/versions/node/v22.23.4/bin/node %h/ICALORA-LABS/frontend/node_modules/next/dist/bin/next start -p 58030 -H 127.0.0.1
+Environment=PORT=58030 HOSTNAME=127.0.0.1
+# Log keamanan (buat dulu: install -d -m 750 ~/logs/keamanan/icalora). ICALORA_PROXY_SECRET
+# (rahasia bersama backend) dibaca dari berkas opsional ini (mode 600).
+Environment=SECURITY_LOG_DIR=%h/logs/keamanan/icalora
+EnvironmentFile=-%h/ICALORA-LABS/deploy/docker/proxy.env
+ExecStart=%h/.nvm/versions/node/v22.23.4/bin/node %h/ICALORA-LABS/frontend/server.mjs
 Restart=always
 RestartSec=3
 StandardOutput=append:%h/ICALORA-LABS/backend/.logs/service_frontend.log

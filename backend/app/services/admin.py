@@ -18,6 +18,7 @@ from typing import Any
 
 from sqlalchemy import text
 
+from app.core import seclog
 from app.core.clients import engine
 from app.services import auth as auth_svc
 
@@ -433,7 +434,10 @@ def add_tokens(user_id: int, amount: int) -> int | None:
 def record_audit(
     actor: dict, action: str, target: dict | None = None, detail: dict | None = None
 ) -> None:
-    """Catat tindakan admin (siapa, apa, pada siapa). Gagal-aman: tak memblokir aksi."""
+    """Catat tindakan admin (siapa, apa, pada siapa). Gagal-aman: tak memblokir aksi.
+
+    Juga ADMIN_ACTION di log keamanan (nama aksi, uid target, kunci yang berubah; tanpa nilai)."""
+    seclog.admin_action(actor, action, target, detail)
     try:
         ensure_settings_schema()
         with engine.begin() as c:

@@ -1,4 +1,10 @@
 import { NextRequest } from "next/server";
+// Modul .mjs bersama server.mjs (log keamanan; tanpa dependensi pihak ketiga).
+import {
+  contextFromHeaders,
+  proxyRejectLine,
+  writeLine,
+} from "../../../../../server/log-keamanan.mjs";
 
 // Proxy same-origin ke backend. Dibuat sebagai Route Handler (bukan rewrites)
 // agar tidak terkena batas waktu 30 detik milik proxy rewrite bawaan Next —
@@ -52,7 +58,45 @@ const FORWARD_REQUEST_HEADERS = [
   "origin",
   "sec-fetch-site",
   "user-agent",
+  // Sidik perangkat sisi klien (fpjs) pada permintaan login/2FA; divalidasi backend.
+  "x-device-fp",
 ];
+
+// Konteks log keamanan yang disisipkan server.mjs (header klien bernama sama selalu dibuang
+// di sana). Diteruskan bersama rahasia proxy agar backend memercayai IP/port/request-id ini.
+const CONTEXT_HEADERS = [
+  "x-request-id",
+  "x-icalora-client-ip",
+  "x-icalora-client-port",
+  "x-icalora-via",
+  "x-icalora-peer",
+  "x-icalora-did",
+  "x-icalora-fp",
+  "x-icalora-ref",
+  "x-icalora-country",
+  "x-icalora-city",
+];
+
+function viaSecurityLogServer(): boolean {
+  return process.env.ICALORA_SECLOG_SERVER === "1";
+}
+
+function proxySecret(): string {
+  const secret = (process.env.ICALORA_PROXY_SECRET ?? "").trim();
+  return secret.length >= 16 ? secret : "";
+}
+
+// Permintaan yang ditolak/gagal di proxy ini tidak sampai ke backend: catat di sini.
+function logLocal(req: NextRequest, status: number, extra: Record<string, unknown> = {}): void {
+  if (!viaSecurityLogServer()) return;
+  try {
+    const ctx = contextFromHeaders((name: string) => req.headers.get(name));
+    if (!ctx) return;
+    void writeLine(proxyRejectLine(ctx, req.method, req.nextUrl.pathname, status, extra));
+  } catch {
+    // log tidak boleh menggagalkan permintaan
+  }
+}
 
 // Header respons backend yang diteruskan ke browser (Set-Cookie disalin terpisah).
 const FORWARD_RESPONSE_HEADERS = new Set([
@@ -106,8 +150,14 @@ async function readBody(req: NextRequest): Promise<Uint8Array | null | "too-larg
 
 async function proxy(req: NextRequest, path: string[] | undefined): Promise<Response> {
   const segments = safeSegments(path);
-  if (!segments) return jsonError(400, "Path tidak valid.");
-  if (!isAllowedPath(segments)) return jsonError(404, "Not Found");
+  if (!segments) {
+    logLocal(req, 400, { reason: "invalid_path" });
+    return jsonError(400, "Path tidak valid.");
+  }
+  if (!isAllowedPath(segments)) {
+    logLocal(req, 404);
+    return jsonError(404, "Not Found");
+  }
 
   const target = `${BACKEND_ORIGIN}/${segments.map(encodeURIComponent).join("/")}${req.nextUrl.search}`;
 
@@ -116,11 +166,20 @@ async function proxy(req: NextRequest, path: string[] | undefined): Promise<Resp
     const value = req.headers.get(name);
     if (value !== null) headers.set(name, value);
   }
+  const secret = proxySecret();
+  if (secret && viaSecurityLogServer()) {
+    for (const name of CONTEXT_HEADERS) {
+      const value = req.headers.get(name);
+      if (value !== null) headers.set(name, value);
+    }
+    headers.set("x-icalora-proxy-auth", secret);
+  }
 
   let body: Uint8Array | undefined;
   if (req.method !== "GET" && req.method !== "HEAD") {
     const read = await readBody(req);
     if (read === "too-large") {
+      logLocal(req, 413);
       return jsonError(413, `Permintaan melebihi ${Math.round(MAX_BODY_BYTES / 1048576)} MB.`);
     }
     body = read ?? undefined;
@@ -155,6 +214,7 @@ async function proxy(req: NextRequest, path: string[] | undefined): Promise<Resp
     });
   } catch (err) {
     const aborted = err instanceof Error && err.name === "AbortError";
+    logLocal(req, aborted ? 504 : 502, { detail: aborted ? "backend timeout" : "backend tidak terjangkau" });
     return jsonError(
       aborted ? 504 : 502,
       aborted

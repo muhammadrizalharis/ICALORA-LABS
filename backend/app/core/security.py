@@ -20,6 +20,7 @@ from starlette.requests import cookie_parser
 from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app.core import seclog
 from app.core.config import get_settings, normalize_origin
 
 _UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
@@ -78,11 +79,22 @@ class SecurityMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        rid = uuid.uuid4().hex[:16]
-        scope.setdefault("state", {})["request_id"] = rid
+        # Request-id dari SecurityLogMiddleware (bisa diteruskan proxy frontend tepercaya).
+        state = scope.setdefault("state", {})
+        rid = state.get("request_id") or uuid.uuid4().hex[:16]
+        state["request_id"] = rid
+        headers_in = Headers(scope=scope)
         if scope.get("method", "GET").upper() in _UNSAFE_METHODS and not origin_allowed(
-            Headers(scope=scope)
+            headers_in
         ):
+            origin = headers_in.get("origin")
+            seclog.event(
+                "CSRF_REJECTED", reason="csrf_origin", risk="MEDIUM",
+                detail=(
+                    f"origin={normalize_origin(origin) or '(tidak valid)'}"
+                    if origin is not None else "sec-fetch-site=cross-site"
+                ),
+            )
             resp = JSONResponse(
                 {"detail": "Asal permintaan tidak diizinkan.", "request_id": rid},
                 status_code=403,

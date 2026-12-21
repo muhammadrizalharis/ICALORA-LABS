@@ -10,6 +10,10 @@ dijalankan dalam container, jadi maintenance cukup satu perintah.
 - Docker + Docker Compose plugin
 - Berkas rahasia `backend/.env` sudah terisi (tidak di-commit)
 - Infra sudah jalan (Redis/SeaweedFS) dan Ollama aktif di host
+- Log keamanan (`docs/15-log-keamanan.md`): folder host `$HOME/logs/keamanan/icalora`
+  (pemilik UID 10001, grup pemilik server, mode 2750) dan `deploy/docker/proxy.env`
+  (`ICALORA_PROXY_SECRET`, mode 600; contoh: `proxy.env.example`). Tanpa folder itu Docker
+  membuatnya milik root dan log keamanan tidak tertulis (aplikasi tetap jalan).
 
 ## Menjalankan
 

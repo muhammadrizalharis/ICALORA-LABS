@@ -27,3 +27,12 @@ def _no_llm_replica(request, monkeypatch):
     from app.services.llm import replica
 
     monkeypatch.setattr(replica, "replicas", lambda: [])
+
+
+@pytest.fixture(autouse=True)
+def _no_security_log_files(monkeypatch):
+    """Log keamanan mati secara bawaan saat uji (uji khusus mengarahkannya ke tmp_path)."""
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "security_log_dir", "")
+    monkeypatch.setattr(get_settings(), "icalora_proxy_secret", "")

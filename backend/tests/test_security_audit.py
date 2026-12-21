@@ -141,7 +141,7 @@ def test_admin_login_fails_closed_on_bad_totp_secret(fake_admin, monkeypatch):
 
 
 def test_password_login_rate_limited_per_email(monkeypatch):
-    monkeypatch.setattr(auth_api.svc, "verify_user_login", lambda email, pw: None)
+    monkeypatch.setattr(auth_api.svc, "verify_user_login", lambda email, pw, outcome=None: None)
     for _ in range(10):
         assert (
             client.post("/auth/login", json={"email": "Korban@uji.id", "password": "x"}).status_code

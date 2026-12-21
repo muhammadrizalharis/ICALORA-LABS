@@ -1,8 +1,9 @@
 """Pagar login: batas percobaan gagal & 2FA TOTP Super Admin.
 
-- IP klien diambil dari header CF-Connecting-IP (diisi Cloudflare; klien tidak bisa
-  memalsukannya lewat tunnel), selain itu alamat soket. X-Forwarded-For TIDAK dipercaya
-  karena bisa diisi bebas oleh klien.
+- IP klien mengikuti aturan kepercayaan proxy log keamanan (app/core/seclog.py): bila
+  ICALORA_PROXY_SECRET diisi, hanya IP yang diteruskan proxy frontend tepercaya (loopback +
+  rahasia cocok); tanpa rahasia, CF-Connecting-IP (perilaku lama); selain itu alamat soket.
+  X-Forwarded-For TIDAK pernah dipercaya karena bisa diisi bebas oleh klien.
 - Hitungan kegagalan disimpan di memori proses (backend = satu proses uvicorn); hilang saat restart.
 """
 
@@ -19,6 +20,7 @@ from collections import deque
 
 from fastapi import HTTPException
 
+from app.core import seclog
 from app.core.config import get_settings
 
 WINDOW_SECONDS = 15 * 60
@@ -26,11 +28,7 @@ _MAX_KEYS = 20_000
 
 
 def client_ip(request) -> str:
-    cf = (request.headers.get("cf-connecting-ip") or "").strip()
-    if cf:
-        return cf[:64]
-    client = getattr(request, "client", None)
-    return client.host if client else "?"
+    return seclog.client_ip_of(request)
 
 
 class FailureLimiter:
@@ -61,6 +59,13 @@ class FailureLimiter:
             if hits is None or len(hits) < self.limit:
                 return 0
             return max(1, int(self.window - (now - hits[0])) + 1)
+
+    def count(self, key: str) -> int:
+        """Jumlah kegagalan dalam jendela saat ini (untuk kolom attempt/risk log keamanan)."""
+        now = time.monotonic()
+        with self._lock:
+            hits = self._prune(key, now)
+            return len(hits) if hits else 0
 
     def fail(self, key: str) -> None:
         now = time.monotonic()
@@ -134,30 +139,40 @@ def totp_at(secret: str, step: int, digits: int = 6) -> str:
     return str(code).zfill(digits)
 
 
-def verify_totp(secret: str, code: str, *, now: float | None = None, drift: int = 1) -> bool:
-    """Cocokkan kode dalam ±drift langkah; kode langkah yang sudah dipakai ditolak (anti-replay)."""
+def totp_status(secret: str, code: str, *, now: float | None = None, drift: int = 1) -> str:
+    """"ok", "invalid", atau "replay" (kode benar tetapi langkahnya sudah pernah dipakai)."""
     code = "".join((code or "").split())
     if len(code) != 6 or not code.isdigit():
-        return False
+        return "invalid"
     current = int((time.time() if now is None else now) // 30)
     for step in range(current - drift, current + drift + 1):
         if hmac.compare_digest(totp_at(secret, step), code):
             with _TOTP_LOCK:
                 if step <= _TOTP_LAST_STEP[0]:
-                    return False
+                    return "replay"
                 _TOTP_LAST_STEP[0] = step
-            return True
-    return False
+            return "ok"
+    return "invalid"
+
+
+def verify_totp(secret: str, code: str, *, now: float | None = None, drift: int = 1) -> bool:
+    """Cocokkan kode dalam ±drift langkah; kode langkah yang sudah dipakai ditolak (anti-replay)."""
+    return totp_status(secret, code, now=now, drift=drift) == "ok"
 
 
 def admin_totp_enabled() -> bool:
     return bool(get_settings().admin_totp_secret.strip())
 
 
-def verify_admin_otp(code: str) -> bool:
+def admin_otp_status(code: str) -> str:
+    """Status kode 2FA Super Admin ("ok"/"invalid"/"replay"); 503 bila rahasia salah konfigurasi."""
     try:
-        return verify_totp(get_settings().admin_totp_secret, code)
+        return totp_status(get_settings().admin_totp_secret, code)
     except TotpConfigError:
         raise HTTPException(
             status_code=503, detail="2FA Super Admin salah konfigurasi di server."
         ) from None
+
+
+def verify_admin_otp(code: str) -> bool:
+    return admin_otp_status(code) == "ok"

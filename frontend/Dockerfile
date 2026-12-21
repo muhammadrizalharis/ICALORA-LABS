@@ -25,12 +25,18 @@ COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/.next ./.next
 COPY --from=builder /app/public ./public
 COPY --from=builder /app/next.config.ts ./next.config.ts
+COPY --from=builder /app/server.mjs ./server.mjs
+COPY --from=builder /app/server ./server
 
-RUN useradd -m -u 10002 webuser && chown -R webuser /app
+# UID 10001 = sama dengan user backend: kedua kontainer menulis berkas log keamanan harian
+# yang sama (bind-mount /var/log/keamanan, berkas 0640).
+RUN useradd -m -u 10001 webuser && chown -R webuser /app
 USER webuser
 
 EXPOSE 58030
 
 # BACKEND_ORIGIN dipakai Route Handler proxy (default 127.0.0.1:58010 via host net).
 # Bind ke 127.0.0.1 saja (host network) — hanya diakses lewat Cloudflare tunnel lokal.
-CMD ["npx", "next", "start", "-p", "58030", "-H", "127.0.0.1"]
+# server.mjs = Next + log keamanan (IP klien tepercaya, cookie did, X-Request-ID).
+ENV PORT=58030 HOSTNAME=127.0.0.1
+CMD ["node", "server.mjs"]
