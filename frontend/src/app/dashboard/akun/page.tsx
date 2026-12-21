@@ -45,8 +45,9 @@ function UserPasswordCard() {
       <h2 className="mb-1 font-semibold text-neutral-900 dark:text-neutral-50">Kata Sandi Masuk</h2>
       <p className="mb-4 text-sm text-neutral-400">
         Buat kata sandi untuk masuk dengan email. Kata sandi baru hanya ditampilkan{" "}
-        <b>satu kali</b> di sini
-        {emailEnabled ? " dan dikirim ke email Anda." : "."}
+        <b>satu kali</b> di sini dan tidak pernah dikirim lewat email
+        {emailEnabled ? "; Anda hanya menerima email pemberitahuan." : "."} Semua sesi di
+        perangkat lain akan dikeluarkan.
       </p>
 
       {result ? (
@@ -69,8 +70,8 @@ function UserPasswordCard() {
           </div>
           <div className="text-xs text-neutral-500 dark:text-neutral-400">
             {result.emailed
-              ? `Kata sandi juga dikirim ke ${result.email}.`
-              : `Tidak terkirim via email${result.email_error ? ` (${result.email_error})` : ""}. Pastikan Anda menyalinnya sekarang.`}
+              ? `Pemberitahuan (tanpa kata sandi) dikirim ke ${result.email}. Salin kata sandi sekarang.`
+              : `Pemberitahuan email tidak terkirim${result.email_error ? ` (${result.email_error})` : ""}. Pastikan Anda menyalin kata sandi sekarang.`}
           </div>
           <button
             onClick={() => setResult(null)}

@@ -571,8 +571,17 @@ function UsersTab({ adminId, isSuper }: { adminId: number; isSuper: boolean }) {
   }
 
   async function addTokens(u: AdminUser, amount: number) {
+    // Referensi pembayaran dicatat di audit; bonus referral hanya cair bila diisi.
+    const ref = window.prompt(
+      `Referensi pembayaran untuk top-up ${u.email} (ID transaksi DANA/bank). Kosongkan bila bukan pembayaran.`,
+      "",
+    );
+    if (ref === null) return;
     try {
-      const d = await giveTokens(u.id, { add: amount });
+      const d = await giveTokens(
+        u.id,
+        ref.trim() ? { add: amount, payment_ref: ref.trim() } : { add: amount },
+      );
       setUsers((prev) =>
         prev.map((x) => (x.id === u.id ? { ...x, token_balance: d.token_balance } : x)),
       );
@@ -587,8 +596,20 @@ function UsersTab({ adminId, isSuper }: { adminId: number; isSuper: boolean }) {
       ? `Batalkan langganan ${u.email}?`
       : `Aktifkan/perpanjang langganan ${u.email}? Pastikan pembayaran sudah diterima.`;
     if (!confirm(ask)) return;
+    let ref = "";
+    if (!cancel) {
+      const input = window.prompt(
+        "Referensi pembayaran (ID transaksi DANA/bank). Wajib untuk admin biasa; bonus referral hanya cair bila diisi.",
+        "",
+      );
+      if (input === null) return;
+      ref = input.trim();
+    }
     try {
-      const d = await setSubscription(u.id, cancel ? { cancel: true } : {});
+      const d = await setSubscription(
+        u.id,
+        cancel ? { cancel: true } : ref ? { payment_ref: ref } : {},
+      );
       setUsers((prev) => prev.map((x) => (x.id === u.id ? { ...x, sub_until: d.sub_until } : x)));
       setMsg(
         cancel
@@ -612,9 +633,19 @@ function UsersTab({ adminId, isSuper }: { adminId: number; isSuper: boolean }) {
   }
 
   async function resetPw(u: AdminUser) {
+    if (
+      !confirm(
+        `Reset kata sandi ${u.email}? Sandi lama langsung tidak berlaku dan semua sesinya dikeluarkan.`,
+      )
+    )
+      return;
     try {
       const d = await resetUserPassword(u.id);
-      setMsg(`Kata sandi baru untuk ${u.email}: ${d.password}`);
+      const until = d.expires_at ? ` (berlaku s.d. ${fmtDate(d.expires_at)})` : "";
+      const sent = d.emailed
+        ? `Tautan sudah dikirim ke ${d.email}.`
+        : `Email tidak terkirim${d.email_error ? ` (${d.email_error})` : ""}; kirim tautan ini lewat kanal resmi:`;
+      setMsg(`Tautan atur-sandi sekali pakai untuk ${u.email}${until}. ${sent} ${d.reset_url}`);
     } catch (e) {
       setMsg(e instanceof Error ? e.message : "Gagal reset.");
     }
@@ -943,18 +974,25 @@ const AUDIT_LABELS: Record<string, string> = {
   "user.role": "Mengubah peran Admin",
   "user.active": "Mengubah status aktif",
   "user.rename": "Mengubah nama",
-  "user.reset_password": "Reset kata sandi",
+  "user.reset_password": "Reset kata sandi (tautan)",
+  "user.password_set_via_link": "Sandi diatur lewat tautan",
+  "user.revoke_sessions": "Mencabut semua sesi",
   "user.delete": "Menghapus pengguna",
+  "settings.update": "Mengubah pengaturan",
 };
 
 function auditDetail(a: AuditItem): string {
   const d = a.detail ?? {};
   if (a.action === "tokens.add")
-    return `+${d.add} (saldo ${d.balance_before} → ${d.balance_after})`;
+    return `+${d.add} (saldo ${d.balance_before} → ${d.balance_after})` +
+      (d.payment_ref ? ` · ref ${String(d.payment_ref)}` : "");
   if (a.action === "tokens.set") return `saldo ${d.balance_before} → ${d.balance_after}`;
   if (a.action === "subscription.activate")
     return `+${d.days} hari, s.d. ${fmtDate(d.sub_until as string | null)}` +
+      (d.payment_ref ? ` · ref ${String(d.payment_ref)}` : " · tanpa ref") +
       (d.referral_bonus ? " · bonus referral diberikan" : "");
+  if (a.action === "settings.update" && d.changes && typeof d.changes === "object")
+    return Object.keys(d.changes as Record<string, unknown>).join(", ");
   if ("from" in d || "to" in d) return `${String(d.from)} → ${String(d.to)}`;
   return "";
 }

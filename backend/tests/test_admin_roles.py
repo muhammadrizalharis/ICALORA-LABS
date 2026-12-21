@@ -23,7 +23,11 @@ def _row(u, balance=0):
 
 @pytest.fixture
 def world(monkeypatch):
-    """Dunia kecil di memori: pengguna, saldo, dan log audit."""
+    return make_world(monkeypatch)
+
+
+def make_world(monkeypatch):
+    """Dunia kecil di memori: pengguna, saldo, dan log audit (dipakai ulang modul lain)."""
     db = {u["id"]: _row(u) for u in (SUPER, STAFF, USER)}
     db[4] = _row({**USER, "id": 4, "email": "demo@x", "is_demo": True, "role": "demo"})
     db[5] = _row({**STAFF, "id": 5, "email": "staf2@x.id"})

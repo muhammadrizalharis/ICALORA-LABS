@@ -4,11 +4,15 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api import auth, features, health, ingest, tools
 from app.core.config import get_settings, session_secret_problem
+from app.core.security import SecurityMiddleware, request_id_of
 from app.services import login_guard
 from app.services.jobs import fail_orphaned_jobs
 
@@ -47,11 +51,18 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     yield
 
 
+# Dokumentasi API (/docs, /redoc, /openapi.json) memetakan semua endpoint termasuk admin:
+# hanya aktif bila ENABLE_API_DOCS=true (pengembangan lokal).
+_DOCS = settings.enable_api_docs
+
 app = FastAPI(
     title=settings.app_name,
     version="0.1.0",
     description="Backend ICALORA-LABS (akademik AI toolkit) by MRH INNOVEX",
     lifespan=lifespan,
+    docs_url="/docs" if _DOCS else None,
+    redoc_url="/redoc" if _DOCS else None,
+    openapi_url="/openapi.json" if _DOCS else None,
 )
 
 app.add_middleware(
@@ -61,6 +72,46 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# Ditambahkan terakhir = lapisan terluar: request-id + cek Origin sebelum CORS/rute.
+app.add_middleware(SecurityMiddleware)
+
+
+@app.exception_handler(StarletteHTTPException)
+async def _http_error(request: Request, exc: StarletteHTTPException):
+    """4xx apa adanya; 5xx dicatat lengkap (termasuk penyebab) dan klien hanya menerima pesan
+    generik + kode rujukan (request-id), tanpa detail galat internal."""
+    if exc.status_code < 500:
+        return await http_exception_handler(request, exc)
+    rid = request_id_of(request)
+    cause = exc.__cause__
+    logger.warning(
+        "HTTP %s %s %s [rid=%s]: %s",
+        exc.status_code, request.method, request.url.path, rid, exc.detail,
+        exc_info=(type(cause), cause, cause.__traceback__) if cause else None,
+    )
+    detail = exc.detail if isinstance(exc.detail, str) and exc.detail else (
+        "Terjadi kesalahan pada server."
+    )
+    return JSONResponse(
+        {"detail": detail, "request_id": rid},
+        status_code=exc.status_code,
+        headers=dict(exc.headers or {}),
+    )
+
+
+@app.exception_handler(Exception)
+async def _unhandled_error(request: Request, exc: Exception):
+    rid = request_id_of(request)
+    logger.error(
+        "Galat tak tertangani %s %s [rid=%s]", request.method, request.url.path, rid,
+        exc_info=(type(exc), exc, exc.__traceback__),
+    )
+    return JSONResponse(
+        {"detail": f"Terjadi kesalahan internal. Kode rujukan: {rid}", "request_id": rid},
+        status_code=500,
+        headers={"X-Request-ID": rid},
+    )
+
 
 app.include_router(health.router)
 app.include_router(auth.router)
@@ -71,4 +122,4 @@ app.include_router(ingest.router)
 
 @app.get("/")
 def root() -> dict:
-    return {"name": settings.app_name, "status": "ok", "docs": "/docs"}
+    return {"name": settings.app_name, "status": "ok"}

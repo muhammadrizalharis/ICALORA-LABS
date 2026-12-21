@@ -29,10 +29,18 @@ import httpx
 from app.core.clients import redis_client
 from app.core.config import get_settings
 from app.ingest.common import text_metrics
+from app.services import netguard
 from app.services.file_extract import extract_text
 
-from . import _WORD_RE as _PKG_WORD_RE
-from . import _chunk_match, _extract_own_dois, _report_id, _sentences, _shingles, online_cache
+from . import (
+    _chunk_match,
+    _extract_own_dois,
+    _report_id,
+    _sentences,
+    _shingles,
+    _words,
+    online_cache,
+)
 
 _MIN_SHINGLES_FOR_SKIP = 300  # dokumen pendek: persentase terlalu goyah untuk melewati pencarian
 
@@ -345,28 +353,34 @@ def _ft_fetch_sem() -> asyncio.Semaphore:
     return _FT_FETCH_SEM
 
 
-async def _crawl4ai_markdown(client: httpx.AsyncClient, url: str) -> str:
+async def _crawl4ai_markdown(url: str) -> str:
     """Ambil teks artikel BERSIH dari URL HTML via Crawl4AI lokal.
 
     Jauh lebih bersih dari penjungkiran tag mentah (membuang nav/menu/iklan,
     merender JS), jadi perbandingan plagiarisme lebih presisi & tak "ngawur".
     Lambat (merender JS) → konkurensi dibatasi & timeout pendek agar tak
     melewati anggaran waktu cek. Gagal-aman: "" bila mati/menolak/timeout.
+    URL yang ditolak penjaga SSRF (alamat tidak publik, port selain 80/443) tidak pernah
+    diteruskan ke Crawl4AI.
     """
     if not settings.crawl4ai_enabled or not settings.crawl4ai_url:
+        return ""
+    try:
+        await netguard.assert_public_url(url)
+    except netguard.BlockedURL:
         return ""
     base = settings.crawl4ai_url.rstrip("/")
     headers = {"Content-Type": "application/json"}
     if settings.crawl4ai_token:
-        headers["Authorization"] = f"Bearer {settings.crawl4ai_token}"
+        headers["Authorization"] = "Bearer " + settings.crawl4ai_token
     try:
         async with _crawl4ai_sem():
-            resp = await client.post(
-                f"{base}/md",
-                json={"url": url},
-                headers=headers,
+            # Klien terpisah khusus layanan lokal tepercaya (bukan klien URL tak tepercaya).
+            async with httpx.AsyncClient(
                 timeout=httpx.Timeout(float(settings.crawl4ai_timeout), connect=6.0),
-            )
+                trust_env=False,
+            ) as local:
+                resp = await local.post(f"{base}/md", json={"url": url}, headers=headers)
         if resp.status_code != 200:
             return ""
         data = resp.json()
@@ -437,6 +451,35 @@ def _pdf_url_from_html(html: str, base_url: str) -> str | None:
     return None
 
 
+async def _guarded_download(
+    client: httpx.AsyncClient, url: str, cap: int
+) -> tuple[int, str, str, bytes] | None:
+    """GET dengan redirect manual (maks. `netguard.MAX_REDIRECTS`), tiap lompatan divalidasi
+    ulang. Kembalikan (status, url_akhir, content-type, isi) atau None bila melebihi batas."""
+    current = url
+    for _ in range(netguard.MAX_REDIRECTS + 1):
+        await netguard.assert_public_url(current)
+        async with client.stream(
+            "GET", current, headers={"User-Agent": "Mozilla/5.0 (ICALORA-LABS)"}
+        ) as resp:
+            if resp.is_redirect:
+                location = resp.headers.get("location")
+                if not location:
+                    return None
+                current = urljoin(str(resp.url), location)
+                continue
+            if resp.status_code != 200:
+                return resp.status_code, str(resp.url) or current, "", b""
+            ctype = (resp.headers.get("content-type") or "").lower()
+            buf = bytearray()
+            async for chunk in resp.aiter_bytes():
+                buf.extend(chunk)
+                if len(buf) > cap:
+                    return None
+            return 200, str(resp.url) or current, ctype, bytes(buf)
+    return None
+
+
 async def _fetch_fulltext(
     client: httpx.AsyncClient, url: str | None, _depth: int = 0
 ) -> str:
@@ -445,29 +488,26 @@ async def _fetch_fulltext(
     Tidak menyimpan apa pun ke disk/DB — byte diproses di memori lalu dibuang.
     Dibatasi ukuran (`online_fulltext_max_bytes`) agar tidak mengunduh berkas
     raksasa. Mengembalikan "" bila gagal/terlalu besar/bukan dokumen teks.
+    `client` wajib klien `netguard.guarded_client` (URL berasal dari pihak luar); URL yang
+    ditolak penjaga SSRF langsung menghasilkan "" tanpa cadangan Crawl4AI.
     """
     if not url or not settings.online_fulltext_enabled:
         return ""
     cap = settings.online_fulltext_max_bytes
-    final_url = url
     try:
-        async with client.stream(
-            "GET", url, headers={"User-Agent": "Mozilla/5.0 (ICALORA-LABS)"}
-        ) as resp:
-            if resp.status_code != 200:
-                # Halaman yang menolak unduh langsung (403/JS-wall) sering masih
-                # bisa dirender Crawl4AI — coba sebagai cadangan terakhir.
-                return await _crawl4ai_markdown(client, url)
-            final_url = str(resp.url) or url
-            ctype = (resp.headers.get("content-type") or "").lower()
-            buf = bytearray()
-            async for chunk in resp.aiter_bytes():
-                buf.extend(chunk)
-                if len(buf) > cap:
-                    return ""
-        data = bytes(buf)
-    except Exception:  # noqa: BLE001
-        return await _crawl4ai_markdown(client, url)
+        got = await _guarded_download(client, url, cap)
+    except Exception as exc:  # noqa: BLE001
+        if netguard.is_blocked(exc):
+            _log.info("Teks-penuh dilewati: URL ditolak penjaga SSRF (%s).", exc)
+            return ""
+        return await _crawl4ai_markdown(url)
+    if got is None:
+        return ""
+    status, final_url, ctype, data = got
+    if status != 200:
+        # Halaman yang menolak unduh langsung (403/JS-wall) sering masih
+        # bisa dirender Crawl4AI — coba sebagai cadangan terakhir.
+        return await _crawl4ai_markdown(final_url)
     if "html" in ctype and b"%PDF" not in data[:1024]:
         try:
             html = data.decode("utf-8", "ignore")
@@ -494,7 +534,7 @@ async def _fetch_fulltext(
             best_html = pdf_text if len(pdf_text) > len(stripped) else stripped
         if len(best_html) >= settings.crawl4ai_min_strip_chars:
             return best_html
-        clean = await _crawl4ai_markdown(client, url)
+        clean = await _crawl4ai_markdown(final_url)
         return clean if len(clean) > len(best_html) else best_html
     try:
         text = await asyncio.to_thread(extract_text, "oa.pdf", data)
@@ -514,6 +554,11 @@ async def _fetch_fulltext_resilient(client: httpx.AsyncClient, url: str | None) 
     (hanya berulang saat hasil kosong).
     """
     attempts = max(1, settings.online_fulltext_fetch_attempts)
+    try:
+        if url:
+            netguard.check_url(url)
+    except netguard.BlockedURL:
+        return ""  # ditolak secara statis: tak perlu diulang
     text = ""
     for i in range(attempts):
         text = await _fetch_fulltext(client, url)
@@ -594,7 +639,11 @@ def _title_in_doc_score(c: dict, doc: str) -> float:
 
 
 async def _enrich_fulltext(
-    client: httpx.AsyncClient, cands: list[dict], doc: str, title_hint: str = ""
+    client: httpx.AsyncClient,
+    cands: list[dict],
+    doc: str,
+    title_hint: str = "",
+    ft_client: httpx.AsyncClient | None = None,
 ) -> None:
     """Perkaya kandidat dengan TEKS PENUH open-access (ephemeral, nol disk).
 
@@ -608,6 +657,14 @@ async def _enrich_fulltext(
     sumber (bukan hanya abstrak) → % akurat untuk karya terbit/duplikat/salinan.
     """
     if not settings.online_fulltext_enabled:
+        return
+    if ft_client is None:
+        # URL teks-penuh tak tepercaya: selalu lewat klien berpenjaga SSRF. `client` (API
+        # tepercaya, mis. Unpaywall) tetap dipakai untuk resolusi metadata.
+        async with netguard.guarded_client(
+            timeout=httpx.Timeout(45.0, connect=10.0), headers=_UA
+        ) as guarded:
+            await _enrich_fulltext(client, cands, doc, title_hint, guarded)
         return
     titles = [t for t in (_extract_title(doc), _clean(title_hint or "")) if t]
     own_dois = {d.lower() for d in _extract_own_dois(doc)}
@@ -717,7 +774,7 @@ async def _enrich_fulltext(
         if not urls:
             return cached or ""
         fetched = await asyncio.gather(
-            *(_fetch_fulltext_resilient(client, u) for u in urls),
+            *(_fetch_fulltext_resilient(ft_client, u) for u in urls),
             return_exceptions=True,
         )
         best = ""
@@ -1773,8 +1830,8 @@ async def _gather_candidates(
             timeout=httpx.Timeout(45.0, connect=10.0),
             headers=_UA,
             follow_redirects=True,
-        ) as ftclient:
-            await _enrich_fulltext(ftclient, candidates, doc, title_hint)
+        ) as apiclient:
+            await _enrich_fulltext(apiclient, candidates, doc, title_hint)
     return candidates, sentences, provider_hits
 
 
@@ -1819,7 +1876,7 @@ def single_source_coverage(doc: str, cands: list[dict]) -> tuple[float, dict | N
     Murah (tanpa jaringan/LLM). Dipakai untuk memutuskan apakah pencarian luas masih perlu:
     bila satu paper menjelaskan hampir seluruh dokumen, sumber lain tak mengubah kesimpulan.
     """
-    doc_sh = _shingles([w.lower() for w in _PKG_WORD_RE.findall(doc)])
+    doc_sh = _shingles(_words(doc))
     if len(doc_sh) < _MIN_SHINGLES_FOR_SKIP:
         return 0.0, None
     best, best_c = 0.0, None
@@ -1827,7 +1884,7 @@ def single_source_coverage(doc: str, cands: list[dict]) -> tuple[float, dict | N
         ft = c.get("_fulltext") or ""
         if not c.get("fulltext_oa") or len(ft) < 4000:
             continue
-        src_sh = _shingles([w.lower() for w in _PKG_WORD_RE.findall(ft)])
+        src_sh = _shingles(_words(ft))
         cov = 100.0 * len(doc_sh & src_sh) / len(doc_sh)
         if cov > best:
             best, best_c = cov, c

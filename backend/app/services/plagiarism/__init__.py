@@ -31,6 +31,7 @@ from app.ingest.common import (
 )
 from app.services.embedding import embed_chunks_budgeted
 from app.services.llm.provider import get_llm
+from app.services.textnorm import fold_for_detection
 
 _log = logging.getLogger(__name__)
 _settings = get_settings()
@@ -38,6 +39,13 @@ _settings = get_settings()
 _SHINGLE = 5
 _SENT_RE = re.compile(r"[^.!?\n]+[.!?]?", re.UNICODE)
 _WORD_RE = re.compile(r"\w+", re.UNICODE)
+
+
+def _words(text: str | None) -> list[str]:
+    """Token kata huruf kecil dari teks yang dinormalisasi (NFKC, tanpa karakter tak terlihat,
+    homoglyph -> Latin): sisipan zero-width/homoglyph tidak lagi memecah atau mengubah kata
+    sehingga salinan tetap terdeteksi. Posisi kalimat tetap dihitung pada teks asli."""
+    return [w.lower() for w in _WORD_RE.findall(fold_for_detection(text or ""))]
 
 # Pencocokan char-n-gram (tahan artefak ekstraksi PDF). Ekstraksi PDF kolom
 # ganda kerap menyisipkan spasi di tengah kata ("exp loration", "pat terns")
@@ -197,7 +205,7 @@ def _char_norm(s: str) -> str:
     """Normalisasi untuk pencocokan char-n-gram: NFKD, huruf kecil, hanya
     alfanumerik (buang spasi/tanda baca). Membuat 'exp loration' dan
     'exploration' identik → kebal artefak ekstraksi PDF."""
-    s = unicodedata.normalize("NFKD", s or "").lower()
+    s = unicodedata.normalize("NFKD", fold_for_detection(s or "")).lower()
     return re.sub(r"[^a-z0-9]", "", s)
 
 
@@ -241,14 +249,14 @@ def _chunk_match(
     # Char-n-gram dibangun HANYA untuk yang lolos → biaya terbatas. Sumber nyata
     # (teks penuh) selalu beririsan tinggi → aman; ribuan kandidat tak relevan
     # dibuang sebelum tahap mahal.
-    doc_words = [w.lower() for w in _WORD_RE.findall(doc)]
+    doc_words = _words(doc)
     doc_sh = _shingles(doc_words)
     prelim: list[tuple[dict, set[str], int]] = []
     for c in candidates:
         body = c.get("_fulltext") or ""
         if not body:
             continue
-        words = [w.lower() for w in _WORD_RE.findall(body)]
+        words = _words(body)
         wsh = _shingles(words)
         prelim.append((c, wsh, len(wsh & doc_sh)))
     prelim.sort(key=lambda t: t[2], reverse=True)
@@ -279,7 +287,7 @@ def _chunk_match(
     # (ambang per-sumber butuh total kontribusi tiap sumber lebih dulu).
     raw: list[dict] = []
     for sent in sentences:
-        words = [w.lower() for w in _WORD_RE.findall(sent)]
+        words = _words(sent)
         sh_seq = _shingle_seq(words)
         sh = set(sh_seq)
         if not sh:
@@ -592,7 +600,7 @@ def _title_in_front_matter(source_title: str, front_shingles: set[str]) -> float
     sekadar mengutipnya. Tahan terhadap pemenggalan baris/hyphenation karena
     dibandingkan pada level shingle kata, bukan substring mentah.
     """
-    tw = [w.lower() for w in _WORD_RE.findall(source_title or "")]
+    tw = _words(source_title)
     if len(tw) < 6:
         return 0.0
     tsh = _shingles(tw, 3)
@@ -881,10 +889,10 @@ def check_plagiarism(
     #      paper sendiri ≈100% termuat), dan
     #   2) DOI-identity: dokumen MENYATAKAN DOI yang sama dengan sumber terbit —
     #      bukti kuat bahwa dokumen ADALAH karya terbit itu (atau duplikatnya).
-    doc_words = [w.lower() for w in _WORD_RE.findall(doc)]
+    doc_words = _words(doc)
     doc_sh = _shingles(doc_words)
     doc_dois = set(_extract_own_dois(doc))
-    front_words = [w.lower() for w in _WORD_RE.findall(_front_matter(doc)[:_TITLE_ZONE_CHARS])]
+    front_words = _words(_front_matter(doc)[:_TITLE_ZONE_CHARS])
     front_sh = _shingles(front_words, 3)
     doi_pub: dict | None = None
     title_pub: dict | None = None
@@ -892,7 +900,7 @@ def check_plagiarism(
     for s in sources + online_sources:
         sdoi = (s.get("doi") or "").strip().lower()
         body = s.get("_fulltext") or ""
-        swords = [w.lower() for w in _WORD_RE.findall(body)]
+        swords = _words(body)
         containment = 0.0
         if len(swords) >= _PUBMATCH_MIN_WORDS:
             ssh = _shingles(swords)

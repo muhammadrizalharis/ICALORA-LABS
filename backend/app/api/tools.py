@@ -77,6 +77,7 @@ from app.services.report.reports import (
     transform_report_html,
 )
 from app.services.text_tools import analyze_text
+from app.services.textnorm import manipulation_summary
 from app.services.transkrip import (
     MAX_AUDIO_BYTES,
     is_supported,
@@ -185,6 +186,8 @@ def _access_guard(request: Request) -> Iterator[None]:
     # --- Proteksi penyalahgunaan (hanya aktif bila di-ON-kan admin) ---
     if slug:
         _enforce_rate_limit(request, user)
+        if slug == _AI_DETECT_SLUG:
+            _enforce_ai_detect_limit(request, user)
         _enforce_token_cost(request, user, slug)
     try:
         yield
@@ -199,6 +202,23 @@ def _access_guard(request: Request) -> Iterator[None]:
 # Cukup untuk 1 proses; default OFF, hanya pagar anti-abuse bila di-ON-kan.
 _RL_LOCK = threading.Lock()
 _RL_HITS: dict[str, deque[float]] = defaultdict(deque)
+# Batas deteksi AI per akun per jam (selalu aktif bila AI_DETECT_RATE_PER_HOUR > 0) agar
+# detektor tidak dipakai sebagai "oracle" untuk menyetel teks sampai lolos.
+_AI_RL_HITS: dict[str, deque[float]] = defaultdict(deque)
+_AI_DETECT_SLUG = "ai-detector"
+
+# Pesan job gagal yang boleh tampil apa adanya (galat isi berkas pengguna, bukan infrastruktur).
+_USER_FACING_ERRORS = (ValueError, OcrUnavailableError)
+
+
+def _job_error(job_id: str, exc: BaseException) -> str:
+    """Pesan galat job untuk pengguna; galat internal hanya dicatat di log (dengan job id)."""
+    if isinstance(exc, HTTPException) and exc.status_code < 500:
+        return str(exc.detail)[:300]
+    if isinstance(exc, _USER_FACING_ERRORS):
+        return str(exc)[:300]
+    logger.error("Job %s gagal", job_id, exc_info=(type(exc), exc, exc.__traceback__))
+    return f"Terjadi kesalahan saat memproses. Silakan coba lagi (kode job {job_id[:8]})."
 
 
 def _client_identity(request: Request, user: dict | None) -> str:
@@ -224,6 +244,32 @@ def _enforce_rate_limit(request: Request, user: dict | None) -> None:
             raise HTTPException(
                 status_code=429,
                 detail=f"Terlalu banyak permintaan. Coba lagi dalam {retry} detik.",
+                headers={"Retry-After": str(retry)},
+            )
+        hits.append(now)
+
+
+def _enforce_ai_detect_limit(request: Request, user: dict | None) -> None:
+    """Batas deteksi AI per akun per jam (AI_DETECT_RATE_PER_HOUR; 0 = mati)."""
+    limit = int(settings.ai_detect_rate_per_hour or 0)
+    if limit <= 0:
+        return
+    key = _client_identity(request, user)
+    now = time.monotonic()
+    window = 3600.0
+    with _RL_LOCK:
+        hits = _AI_RL_HITS[key]
+        while hits and now - hits[0] > window:
+            hits.popleft()
+        if len(hits) >= limit:
+            retry = max(1, int(window - (now - hits[0])))
+            minutes = max(1, (retry + 59) // 60)
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    f"Batas {limit} deteksi AI per jam tercapai. "
+                    f"Coba lagi dalam {minutes} menit."
+                ),
                 headers={"Retry-After": str(retry)},
             )
         hits.append(now)
@@ -505,7 +551,7 @@ def grammar(body: TextIn, request: Request) -> dict:
         _log(request, "grammar-checker", "Grammar Check", body.text[:200], res)
         return res
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"LLM gagal: {exc}") from exc
+        raise HTTPException(status_code=502, detail="LLM gagal.") from exc
 
 
 def _store_grammar_file_result(
@@ -546,7 +592,7 @@ async def _job_run_grammar_text(
             )
         complete_job(job_id, hist_id)
     except Exception as exc:  # noqa: BLE001
-        fail_job(job_id, str(exc))
+        fail_job(job_id, _job_error(job_id, exc))
 
 
 async def _job_run_grammar_file(
@@ -559,7 +605,7 @@ async def _job_run_grammar_file(
         )
         complete_job(job_id, hist_id)
     except Exception as exc:  # noqa: BLE001
-        fail_job(job_id, str(exc))
+        fail_job(job_id, _job_error(job_id, exc))
 
 
 @router.post("/grammar-check-async")
@@ -599,7 +645,7 @@ def paraphrase_ep(body: ParaphraseIn, request: Request) -> dict:
         _log(request, "paraphraser", "Parafrase", body.text[:200], res)
         return res
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"LLM gagal: {exc}") from exc
+        raise HTTPException(status_code=502, detail="LLM gagal.") from exc
 
 
 @router.post("/humanize")
@@ -610,7 +656,7 @@ def humanize_ep(body: TextIn, request: Request) -> dict:
         _log(request, "humanizer", "Humanize", body.text[:200], res)
         return res
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"LLM gagal: {exc}") from exc
+        raise HTTPException(status_code=502, detail="LLM gagal.") from exc
 
 
 # --- Alat transformasi: versi async + unggah PDF + laporan diff bersorotan -----
@@ -689,7 +735,7 @@ async def _job_run_transform(
         )
         complete_job(job_id, hist_id)
     except Exception as exc:  # noqa: BLE001
-        fail_job(job_id, str(exc))
+        fail_job(job_id, _job_error(job_id, exc))
 
 
 def _launch_transform_text(
@@ -804,7 +850,7 @@ def transform_report_ep(history_id: int, request: Request, dl: int = 0) -> Respo
             )
         )
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"Render laporan gagal: {exc}") from exc
+        raise HTTPException(status_code=502, detail="Render laporan gagal.") from exc
     try:
         save_tool_file(
             uid, history_id, result.get("source_filename"), TRANSFORM_REPORT_MIME, pdf, None
@@ -986,6 +1032,8 @@ async def _run_plagiarism_merged(
     res["online_providers"] = [
         {"name": k, "hits": v} for k, v in sorted(providers.items(), key=lambda kv: -kv[1])
     ]
+    # Cek karakter tersembunyi/homoglyph otomatis (pencocokan sudah memakai teks ternormalisasi).
+    res["hidden_text"] = manipulation_summary(text)
     return res
 
 
@@ -998,7 +1046,7 @@ async def plagiarism_ep(body: PlagiarismIn, request: Request) -> dict:
         _log(request, "plagiarism-checker", "Cek Plagiarisme", body.text[:200], res)
         return res
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"Cek plagiarisme gagal: {exc}") from exc
+        raise HTTPException(status_code=502, detail="Cek plagiarisme gagal.") from exc
 
 
 @router.post("/plagiarism-online")
@@ -1012,7 +1060,7 @@ async def plagiarism_online_ep(body: PlagiarismIn, request: Request) -> dict:
     try:
         res = await online_check(body.text)
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"Cek daring gagal: {exc}") from exc
+        raise HTTPException(status_code=502, detail="Cek daring gagal.") from exc
     return res
 
 
@@ -1067,7 +1115,7 @@ async def plagiarism_file_ep(  # noqa: B008
             text, min(max(top_k, 1), 60), _title_hint_from_filename(file.filename), ex
         )
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"Cek plagiarisme gagal: {exc}") from exc
+        raise HTTPException(status_code=502, detail="Cek plagiarisme gagal.") from exc
 
     is_pdf = (file.filename or "").lower().endswith(".pdf")
     title = _clean_doc_title(doc_title, file.filename or "Cek Plagiarisme")
@@ -1116,7 +1164,7 @@ async def _job_run_text(
             )
         complete_job(job_id, hist_id)
     except Exception as exc:  # noqa: BLE001
-        fail_job(job_id, str(exc))
+        fail_job(job_id, _job_error(job_id, exc))
 
 
 async def _job_run_file(
@@ -1130,7 +1178,7 @@ async def _job_run_file(
             try:
                 data, text = await run_in_threadpool(ocr_pdf, data)
             except (OcrUnavailableError, ValueError) as exc:
-                fail_job(job_id, str(exc))
+                fail_job(job_id, _job_error(job_id, exc))
                 return
             if len(text.strip()) < 200:
                 fail_job(
@@ -1161,7 +1209,7 @@ async def _job_run_file(
                 )
         complete_job(job_id, hist_id)
     except Exception as exc:  # noqa: BLE001
-        fail_job(job_id, str(exc))
+        fail_job(job_id, _job_error(job_id, exc))
 
 
 @router.post("/plagiarism-async")
@@ -1261,7 +1309,7 @@ def plagiarism_report_ep(history_id: int, request: Request, dl: int = 0) -> Resp
     try:
         pdf = build_report_pdf(f["data"], item["result"] or {})
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"Render laporan gagal: {exc}") from exc
+        raise HTTPException(status_code=502, detail="Render laporan gagal.") from exc
     base = (item.get("result") or {}).get("doc_title") or (
         (f.get("filename") or "laporan").rsplit(".", 1)[0]
     )
@@ -1319,7 +1367,7 @@ def ai_detect_report_ep(history_id: int, request: Request, dl: int = 0) -> Respo
             pdf = build_ai_report_pdf(orig["data"], result, {"title": item.get("title")})
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(
-                status_code=502, detail=f"Render laporan gagal: {exc}"
+                status_code=502, detail="Render laporan gagal."
             ) from exc
         if uid:
             try:
@@ -1335,7 +1383,7 @@ def ai_detect_report_ep(history_id: int, request: Request, dl: int = 0) -> Respo
         html = ai_detector_report_html(result, {"title": item.get("title")})
         pdf = render_pdf(html)
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"Render laporan gagal: {exc}") from exc
+        raise HTTPException(status_code=502, detail="Render laporan gagal.") from exc
     return _pdf_response(pdf, f"laporan-ai-detector-{history_id}.pdf", dl)
 
 
@@ -1368,7 +1416,7 @@ def grammar_report_ep(history_id: int, request: Request, dl: int = 0) -> Respons
             )
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(
-                status_code=502, detail=f"Render laporan gagal: {exc}"
+                status_code=502, detail="Render laporan gagal."
             ) from exc
         if uid:
             try:
@@ -1384,7 +1432,7 @@ def grammar_report_ep(history_id: int, request: Request, dl: int = 0) -> Respons
         html = grammar_report_html(result, {"title": item.get("title")})
         pdf = render_pdf(html)
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"Render laporan gagal: {exc}") from exc
+        raise HTTPException(status_code=502, detail="Render laporan gagal.") from exc
     return _pdf_response(pdf, f"laporan-grammar-{history_id}.pdf", dl)
 
 
@@ -1396,7 +1444,7 @@ def rewrite_ep(body: RewriteIn, request: Request) -> dict:
         _log(request, "ai-rewriter", "AI Rewriter", body.text[:200], res)
         return res
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"LLM gagal: {exc}") from exc
+        raise HTTPException(status_code=502, detail="LLM gagal.") from exc
 
 
 @router.post("/chat")
@@ -1413,7 +1461,7 @@ def chat_ep(body: ChatIn, request: Request) -> dict:
         _log(request, "ai-chat", "AI Chat", last[:200], res)
         return res
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"LLM gagal: {exc}") from exc
+        raise HTTPException(status_code=502, detail="LLM gagal.") from exc
 
 
 @router.post("/grade")
@@ -1424,7 +1472,7 @@ def grade_ep(body: GradeIn, request: Request) -> dict:
         _log(request, "ai-grader", "AI Grader", body.text[:200], res)
         return res
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"LLM gagal: {exc}") from exc
+        raise HTTPException(status_code=502, detail="LLM gagal.") from exc
 
 
 @router.post("/reader-reactions")
@@ -1435,7 +1483,7 @@ def reader_reactions_ep(body: TextIn, request: Request) -> dict:
         _log(request, "reader-reactions", "Reader Reactions", body.text[:200], res)
         return res
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"LLM gagal: {exc}") from exc
+        raise HTTPException(status_code=502, detail="LLM gagal.") from exc
 
 
 @router.post("/resume")
@@ -1453,7 +1501,7 @@ def resume_ep(body: ResumeIn, request: Request) -> dict:
         _log(request, "resume-builder", "Resume Builder", body.info[:200], res)
         return res
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"LLM gagal: {exc}") from exc
+        raise HTTPException(status_code=502, detail="LLM gagal.") from exc
 
 
 @router.post("/citations")
@@ -1464,27 +1512,67 @@ def citations_ep(body: CitationIn, request: Request) -> dict:
         _log(request, "citation-finder", "Citation Finder", body.text[:200], res)
         return res
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"Pencarian sitasi gagal: {exc}") from exc
+        raise HTTPException(status_code=502, detail="Pencarian sitasi gagal.") from exc
+
+
+# Skor AI untuk selain Super Admin ditampilkan dalam pita 5 poin: angka sangat rinci
+# memudahkan detektor dipakai sebagai "oracle" untuk menyetel teks sampai lolos.
+_AI_BAND = 5
+_AI_SCORE_KEYS = (
+    "ai_probability", "raw_score", "stat_probability", "llm_probability",
+    "model_probability", "emb_model_probability",
+)
+
+
+def _band(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return value
+    return float(max(0, min(100, round(value / _AI_BAND) * _AI_BAND)))
+
+
+def _public_ai_result(res: dict, exact: bool) -> dict:
+    if exact:
+        return res
+    out = dict(res)
+    for key in _AI_SCORE_KEYS:
+        if key in out:
+            out[key] = _band(out[key])
+    if isinstance(out.get("binoculars_score"), (int, float)):
+        out["binoculars_score"] = round(float(out["binoculars_score"]), 2)
+    if isinstance(out.get("segments"), list):
+        out["segments"] = [
+            {**seg, "ai_probability": _band(seg.get("ai_probability"))}
+            if isinstance(seg, dict) else seg
+            for seg in out["segments"]
+        ]
+    out["score_band"] = _AI_BAND
+    return out
+
+
+def _exact_ai_scores(request: Request) -> bool:
+    user = optional_user_from_request(request)
+    return bool(user and user.get("is_admin"))
 
 
 @router.post("/ai-detect")
 def ai_detect_ep(body: TextIn, request: Request) -> dict:
     _guard(body.text)
     try:
-        res = detect_ai(body.text)
+        res = _public_ai_result(detect_ai(body.text), _exact_ai_scores(request))
         logged = {**res, "input_text": body.text}
         _log(request, "ai-detector", "AI Detector", body.text[:200], logged)
         return res
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"Deteksi AI gagal: {exc}") from exc
+        raise HTTPException(status_code=502, detail="Deteksi AI gagal.") from exc
 
 
 def _store_ai_file_result(
     user_id: int | None, text: str, data: bytes, filename: str | None, is_pdf: bool,
+    exact: bool = False,
 ) -> tuple[dict, int | None]:
     """Jalankan deteksi AI pada teks penuh, simpan hasil + PDF asli (untuk laporan
     berformat identik dengan sorotan segmen). Mengembalikan (hasil, history_id)."""
-    res = detect_ai(text)
+    res = _public_ai_result(detect_ai(text), exact)
     res["has_original_pdf"] = is_pdf
     res["source_filename"] = filename
     logged = {**res, "input_text": text}
@@ -1547,26 +1635,27 @@ async def ai_detect_file_ep(  # noqa: B008
         user = optional_user_from_request(request)
         uid = user["id"] if user else None
         res, _ = await run_in_threadpool(
-            _store_ai_file_result, uid, text, data, file.filename, is_pdf
+            _store_ai_file_result, uid, text, data, file.filename, is_pdf,
+            bool(user and user.get("is_admin")),
         )
         return res
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"Deteksi AI gagal: {exc}") from exc
+        raise HTTPException(status_code=502, detail="Deteksi AI gagal.") from exc
 
 
 async def _job_run_ai_file(
     job_id: str, user_id: int | None, text: str, data: bytes, filename: str | None,
-    is_pdf: bool,
+    is_pdf: bool, exact: bool = False,
 ) -> None:
     try:
         _, hist_id = await run_in_threadpool(
-            _store_ai_file_result, user_id, text, data, filename, is_pdf
+            _store_ai_file_result, user_id, text, data, filename, is_pdf, exact
         )
         complete_job(job_id, hist_id)
     except Exception as exc:  # noqa: BLE001
-        fail_job(job_id, str(exc))
+        fail_job(job_id, _job_error(job_id, exc))
 
 
 @router.post("/ai-detect-file-async")
@@ -1581,7 +1670,9 @@ async def ai_detect_file_async_ep(  # noqa: B008
     user = optional_user_from_request(request)
     uid = user["id"] if user else None
     job_id = _new_billed_job(request, uid, "ai-detector", file.filename or "AI Detector", text)
-    _spawn(_job_run_ai_file(job_id, uid, text, data, file.filename, is_pdf))
+    _spawn(_job_run_ai_file(
+        job_id, uid, text, data, file.filename, is_pdf, bool(user and user.get("is_admin"))
+    ))
     return {"job_id": job_id, "status": "processing"}
 
 
@@ -1593,7 +1684,7 @@ def authorship_ep(body: AuthorshipIn, request: Request) -> dict:
         _log(request, "authorship", "Authorship", body.text[:200], res)
         return res
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"Analisis kepenulisan gagal: {exc}") from exc
+        raise HTTPException(status_code=502, detail="Analisis kepenulisan gagal.") from exc
 
 
 @router.post("/toc")
@@ -1604,7 +1695,7 @@ def toc_ep(body: TextIn, request: Request) -> dict:
         _log(request, "daftar-isi", "Daftar Isi Otomatis", body.text[:200], res)
         return res
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"LLM gagal: {exc}") from exc
+        raise HTTPException(status_code=502, detail="LLM gagal.") from exc
 
 
 def _store_toc_result(
@@ -1642,7 +1733,7 @@ async def _job_run_toc(
         )
         complete_job(job_id, hist_id)
     except Exception as exc:  # noqa: BLE001
-        fail_job(job_id, str(exc))
+        fail_job(job_id, _job_error(job_id, exc))
 
 
 @router.post("/toc-async")
@@ -1685,7 +1776,7 @@ def toc_report_ep(history_id: int, request: Request, dl: int = 0) -> Response:
     try:
         pdf = render_pdf(toc_report_html(result, {"title": item.get("title")}))
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"Render laporan gagal: {exc}") from exc
+        raise HTTPException(status_code=502, detail="Render laporan gagal.") from exc
     if uid:
         try:
             save_tool_file(
@@ -1704,7 +1795,7 @@ def improve_ep(body: ImproveIn, request: Request) -> dict:
         _log(request, "perbaikan-dokumen", "Perbaikan Dokumen", body.text[:200], res)
         return res
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"LLM gagal: {exc}") from exc
+        raise HTTPException(status_code=502, detail="LLM gagal.") from exc
 
 
 @router.post("/hidden-text")
@@ -1715,7 +1806,7 @@ def hidden_text_ep(body: HiddenTextIn, request: Request) -> dict:
         _log(request, "hidden-text", "Cek Hidden Text & Typo", body.text[:200], res)
         return res
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"Pemindaian gagal: {exc}") from exc
+        raise HTTPException(status_code=502, detail="Pemindaian gagal.") from exc
 
 
 @router.post("/doc-chat")
@@ -1729,7 +1820,7 @@ def doc_chat_ep(body: DocChatIn, request: Request) -> dict:
         _log(request, "chat-pdf", "Chat PDF", last[:200], res)
         return res
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"LLM gagal: {exc}") from exc
+        raise HTTPException(status_code=502, detail="LLM gagal.") from exc
 
 
 @router.post("/publikasi")
@@ -1740,7 +1831,7 @@ def publikasi_ep(body: PublikasiIn, request: Request) -> dict:
         _log(request, "publikasi-jurnal", "Publikasi Jurnal", body.text[:200], res)
         return res
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"Rekomendasi publikasi gagal: {exc}") from exc
+        raise HTTPException(status_code=502, detail="Rekomendasi publikasi gagal.") from exc
 
 
 @router.post("/transcribe")
@@ -1776,7 +1867,7 @@ async def transcribe_ep(
             ),
         ) from exc
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"Transkripsi gagal: {exc}") from exc
+        raise HTTPException(status_code=502, detail="Transkripsi gagal.") from exc
     _log(request, "transkrip-audio", "Transkrip Audio", file.filename or "audio", res)
     return res
 
@@ -1796,7 +1887,7 @@ async def report_pdf_ep(body: ReportPdfIn) -> Response:
     try:
         pdf = render_pdf(body.html)
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"Render PDF gagal: {exc}") from exc
+        raise HTTPException(status_code=502, detail="Render PDF gagal.") from exc
     return Response(
         content=pdf,
         media_type="application/pdf",

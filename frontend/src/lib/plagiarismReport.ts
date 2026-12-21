@@ -114,6 +114,8 @@ export interface Report {
   local_corpus_partial?: { embedded: number; total: number } | null;
   online_merged?: boolean;
   online_providers?: { name: string; hits: number }[];
+  /** Cek otomatis karakter tak terlihat/homoglyph (pencocokan memakai teks ternormalisasi). */
+  hidden_text?: { risk: string; total: number; counts?: Record<string, number> };
 }
 
 export const HILITE = [

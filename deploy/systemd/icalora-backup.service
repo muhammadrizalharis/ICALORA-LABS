@@ -4,6 +4,10 @@ Description=ICALORA-LABS backup DB ke Google Drive
 [Service]
 Type=oneshot
 Environment=KEEP=7
+# Enkripsi wajib: kunci PUBLIK penerima diambil dari backend/.env (BACKUP_AGE_RECIPIENT /
+# BACKUP_AGE_RECIPIENTS_FILE / BACKUP_GPG_RECIPIENT); tanpa itu backup berhenti sebelum dump.
+# REMOTE_RETENTION=0 bila retensi Drive dijalankan dari mesin lain (docs/14-backup-restore.md).
+Environment=REMOTE_RETENTION=1
 ExecStart=%h/ICALORA-LABS/scripts/backup_to_drive.sh
 StandardOutput=append:%h/ICALORA-LABS/backend/.logs/backup.log
 StandardError=append:%h/ICALORA-LABS/backend/.logs/backup.log

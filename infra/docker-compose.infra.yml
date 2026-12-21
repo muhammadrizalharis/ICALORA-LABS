@@ -12,12 +12,12 @@ name: icalora-infra
 
 services:
   # CATATAN MIGRASI STORAGE:
-  # Postgres (storage korpus, ~85 GB) telah DIPINDAH ke VM terpisah (storage-only)
-  # untuk melegakan disk server GPU. App terhubung via POSTGRES_HOST di backend/.env
-  # (diarahkan ke IP VM). Service di bawah ini DINONAKTIFKAN agar tidak membuat
-  # instance Postgres kosong yang membingungkan. Untuk menjalankan Postgres lokal
-  # lagi, hapus komentar blok ini + volume 'pgdata' di bawah, lalu set POSTGRES_HOST
-  # kembali ke 127.0.0.1.
+  # Postgres (storage korpus, ~85 GB) dikelola DI LUAR compose ini: dulu di VM storage
+  # terpisah, kini dipindah oleh skrip operator ke container lokal (image
+  # pgvector/pgvector:0.8.7-pg16-bookworm, hanya 127.0.0.1:54432). App terhubung via
+  # POSTGRES_HOST/PORT di backend/.env. Service di bawah ini SENGAJA DINONAKTIFKAN — jangan
+  # diaktifkan (bentrok nama container & volume kosong). Role aplikasi non-superuser:
+  # infra/postgres/least-privilege.sql (docs/08-database-security.md §2a).
   # postgres:
   #   image: pgvector/pgvector:pg16
   #   container_name: icalora-postgres

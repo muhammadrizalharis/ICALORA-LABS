@@ -1,6 +1,7 @@
 """Konfigurasi aplikasi ICALORA-LABS (dibaca dari environment / .env)."""
 
 from functools import lru_cache
+from urllib.parse import urlsplit
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -104,6 +105,27 @@ class Settings(BaseSettings):
     session_secret: str = Field(default=DEFAULT_SESSION_SECRET)
     session_cookie: str = Field(default="icalora_session")
     session_ttl_days: int = Field(default=30)
+    # Atribut Secure cookie sesi: "auto" (kosong) = aktif bila FRONTEND_BASE_URL https:// atau
+    # APP_ENV=production (tidak bergantung header X-Forwarded-Proto dari klien); "true"/"false"
+    # memaksa nilainya (false hanya untuk pengembangan lokal lewat http://).
+    session_cookie_secure: str = Field(default="auto")
+    # Prefiks "__Host-" (wajib Secure, Path=/, tanpa Domain) agar subdomain lain di domain
+    # induk yang sama tidak bisa menimpa/menyisipkan cookie sesi (cookie tossing).
+    session_cookie_host_prefix: bool = Field(default=True)
+    # Tolak POST/PUT/PATCH/DELETE dari browser bila header Origin bukan asal frontend
+    # (FRONTEND_BASE_URL, CORS_ORIGINS, CSRF_TRUSTED_ORIGINS). SameSite=Lax tidak melindungi
+    # dari subdomain lain karena *.my.id terhitung satu "site".
+    csrf_origin_check: bool = Field(default=True)
+    csrf_trusted_origins: str = Field(default="")
+    # /docs, /redoc, /openapi.json hanya untuk pengembangan lokal.
+    enable_api_docs: bool = Field(default=False)
+    # Iterasi PBKDF2-HMAC-SHA256 untuk hash kata sandi (OWASP 2023: >= 600.000).
+    # Hash lama otomatis di-hash ulang saat login berhasil.
+    password_pbkdf2_iterations: int = Field(default=600_000)
+    # Masa berlaku tautan atur-sandi sekali pakai dari Super Admin (jam).
+    password_link_ttl_hours: int = Field(default=24)
+    # Batas deteksi AI per akun per jam (anti "oracle"); 0 = tanpa batas. Super Admin bebas.
+    ai_detect_rate_per_hour: int = Field(default=30)
     history_retention_days: int = Field(default=3)
     frontend_base_url: str = Field(default="http://localhost:58030")
     allow_demo_login: bool = Field(default=False)
@@ -270,6 +292,51 @@ class Settings(BaseSettings):
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+    @property
+    def cookie_secure(self) -> bool:
+        """Apakah cookie sesi/OAuth diberi atribut Secure (lihat SESSION_COOKIE_SECURE)."""
+        mode = (self.session_cookie_secure or "").strip().lower()
+        if mode in {"1", "true", "yes", "on"}:
+            return True
+        if mode in {"0", "false", "no", "off"}:
+            return False
+        return (self.frontend_base_url or "").strip().lower().startswith("https://") or (
+            (self.app_env or "").strip().lower() == "production"
+        )
+
+    def cookie_name(self, base: str) -> str:
+        """Nama cookie: berprefiks "__Host-" bila Secure aktif (dan prefiks tidak dimatikan)."""
+        if self.cookie_secure and self.session_cookie_host_prefix and not base.startswith("__"):
+            return f"__Host-{base}"
+        return base
+
+    @property
+    def session_cookie_name(self) -> str:
+        return self.cookie_name(self.session_cookie)
+
+    @property
+    def trusted_origins(self) -> set[str]:
+        """Asal (scheme://host[:port]) yang boleh mengirim permintaan pengubah dari browser."""
+        raw = [self.frontend_base_url, *self.cors_origin_list]
+        raw += [o.strip() for o in self.csrf_trusted_origins.split(",") if o.strip()]
+        return {o for o in (normalize_origin(x) for x in raw) if o}
+
+
+def normalize_origin(value: str | None) -> str | None:
+    """"https://Host:443/x" -> "https://host"; None bila bukan URL http(s) yang sah."""
+    try:
+        parts = urlsplit((value or "").strip())
+        host = (parts.hostname or "").lower()
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not host:
+        return None
+    if ":" in host:
+        host = f"[{host}]"
+    default = 443 if parts.scheme == "https" else 80
+    return f"{parts.scheme}://{host}" + (f":{port}" if port and port != default else "")
 
 
 @lru_cache

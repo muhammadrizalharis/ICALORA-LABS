@@ -5,6 +5,10 @@ After=network.target icalora-backend.service
 [Service]
 Type=simple
 WorkingDirectory=%h/ICALORA-LABS/backend
+# Bot tidak memakai rahasia ini; variabel environment menimpa nilai dari backend/.env.
+Environment=SMTP_HOST= SMTP_USER= SMTP_PASSWORD= SMTP_FROM= POSTGRES_PASSWORD= REDIS_PASSWORD=
+Environment=S3_SECRET_KEY= GOOGLE_CLIENT_SECRET= ADMIN_PASSWORD= ADMIN_TOTP_SECRET= CRAWL4AI_TOKEN=
+Environment=TAVILY_API_KEY= BRAVE_API_KEY= OPENALEX_API_KEY= CORE_API_KEY= SEMANTIC_SCHOLAR_API_KEY= NCBI_API_KEY=
 ExecStart=%h/ICALORA-LABS/backend/.venv/bin/python -m app.bot.telegram_bot
 Restart=always
 RestartSec=5

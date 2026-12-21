@@ -10,7 +10,9 @@
 # - Port 58010 (backend) & 58030 (frontend) bind langsung ke host. Karena itu,
 #   HENTIKAN dulu service systemd lama agar port tidak bentrok:
 #     systemctl --user stop icalora-backend icalora-bot icalora-frontend
-# - Rahasia dibaca dari backend/.env (TIDAK di-commit; lihat .gitignore).
+# - Rahasia dibaca dari backend/.env (TIDAK di-commit; lihat .gitignore). Kredensial SMTP
+#   (akun pengirim KHUSUS, bukan kotak surat pribadi/admin) hanya diterima backend; container
+#   bot menerima nilai kosong untuk semua rahasia yang tidak dipakainya.
 
 name: icalora-app
 
@@ -56,6 +58,27 @@ services:
     network_mode: host
     env_file:
       - ../../backend/.env
+    # Bot hanya butuh TELEGRAM_*, SESSION_SECRET (token internal) dan BACKEND_BASE_URL.
+    # Rahasia lain dari backend/.env DIKOSONGKAN di container ini (environment menimpa
+    # env_file): bila bot dibobol, kotak surat SMTP, DB, S3, OAuth & sandi admin tidak ikut bocor.
+    environment:
+      SMTP_HOST: ""
+      SMTP_USER: ""
+      SMTP_PASSWORD: ""
+      SMTP_FROM: ""
+      POSTGRES_PASSWORD: ""
+      REDIS_PASSWORD: ""
+      S3_SECRET_KEY: ""
+      GOOGLE_CLIENT_SECRET: ""
+      ADMIN_PASSWORD: ""
+      ADMIN_TOTP_SECRET: ""
+      CRAWL4AI_TOKEN: ""
+      TAVILY_API_KEY: ""
+      BRAVE_API_KEY: ""
+      OPENALEX_API_KEY: ""
+      CORE_API_KEY: ""
+      SEMANTIC_SCHOLAR_API_KEY: ""
+      NCBI_API_KEY: ""
     command: ["python", "-m", "app.bot.telegram_bot"]
     # SENGAJA tanpa docker.sock (audit keamanan): akses Docker = root server bila bot dibobol.
     # /services memakai HTTP; /restart & /logs dimatikan (dilakukan admin di server).

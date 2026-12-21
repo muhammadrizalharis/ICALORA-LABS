@@ -398,6 +398,9 @@ def update_user(user_id: int, fields: dict[str, Any]) -> dict | None:
     if "is_active" in fields and fields["is_active"] is not None:
         sets.append("is_active = :ac")
         params["ac"] = bool(fields["is_active"])
+        if not params["ac"]:
+            # Nonaktif = cabut semua sesi: token lama tidak hidup lagi saat akun diaktifkan ulang.
+            sets.append("session_version = session_version + 1")
     if "name" in fields and fields["name"] is not None:
         sets.append("name = :nm")
         params["nm"] = str(fields["name"])[:200]

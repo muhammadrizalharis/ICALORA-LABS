@@ -168,6 +168,14 @@ export default function PlagiarismReport({ report, documentText, docTitle = "", 
         </div>
       )}
 
+      {report.hidden_text?.risk === "tinggi" && (
+        <div className="rounded-lg border border-red-400 bg-red-50 px-3 py-2 text-[11px] text-red-900 dark:border-red-500/60 dark:bg-red-500/10 dark:text-red-100">
+          Dokumen memuat {report.hidden_text.total} karakter tak terlihat/homoglyph yang sering
+          dipakai untuk mengelabui pemeriksa. Pencocokan sudah memakai teks yang dinormalisasi;
+          tinjau dokumen secara manual sebelum mengambil keputusan.
+        </div>
+      )}
+
       {report.online_budget_exhausted && (
         <div className="rounded-lg border border-amber-400 bg-amber-50 px-3 py-2 text-[11px] text-amber-900 dark:border-amber-500/60 dark:bg-amber-500/10 dark:text-amber-100">
           Kuota harian OpenAlex habis saat pemeriksaan ini; sumber dari OpenAlex tidak dapat

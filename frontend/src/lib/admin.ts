@@ -76,7 +76,7 @@ export function patchUser(
 /** Beri token. Admin biasa: hanya `add` (ada batas per pemberian). Super Admin: add/set. */
 export function giveTokens(
   id: number,
-  body: { add: number } | { set: number },
+  body: { add: number; payment_ref?: string } | { set: number },
 ): Promise<{ ok: boolean; user_id: number; token_balance: number }> {
   return req(`/auth/admin/users/${id}/tokens`, { method: "POST", body: JSON.stringify(body) });
 }
@@ -100,9 +100,16 @@ export function deleteUser(id: number): Promise<{ ok: boolean }> {
   return req(`/auth/admin/users/${id}`, { method: "DELETE" });
 }
 
-export function resetUserPassword(
-  id: number,
-): Promise<{ ok: boolean; password: string; email: string | null }> {
+/** Reset sandi pengguna: sandi lama gugur, sesi dicabut, dan dibuat TAUTAN atur-sandi
+ * sekali pakai (dikirim ke email terdaftar bila SMTP aktif). Tidak ada sandi polos. */
+export function resetUserPassword(id: number): Promise<{
+  ok: boolean;
+  reset_url: string;
+  expires_at: string | null;
+  email: string | null;
+  emailed: boolean;
+  email_error: string | null;
+}> {
   return req(`/auth/admin/users/${id}/reset-password`, { method: "POST" });
 }
 
@@ -164,7 +171,7 @@ export function putSettings(patch: Partial<AppSettings>): Promise<{ ok: boolean;
 
 export function setSubscription(
   id: number,
-  body: { days?: number } | { cancel: true },
+  body: { days?: number; payment_ref?: string } | { cancel: true },
 ): Promise<{ ok: boolean; sub_until: string | null }> {
   return req(`/auth/admin/users/${id}/subscription`, { method: "POST", body: JSON.stringify(body) });
 }

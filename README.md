@@ -69,7 +69,7 @@ deteksi plagiarisme & AI yang **sah, transparan, dan terpercaya**, dibangun
 | **Self-contained** | Semua kode, korpus, dataset, model, dan aset dibangun khusus untuk ICALORA-LABS. |
 | **AI yang jujur** | AI detector sentence-level dengan highlight & disclaimer akurasi — tanpa klaim berlebihan. |
 | **Laporan terverifikasi** | Setiap fitur menghasilkan laporan PDF yang bisa diunduh. |
-| **Privasi & keamanan** | Semua layanan mengikat `127.0.0.1`, self-hosted, anti-malware. |
+| **Privasi & keamanan** | Semua layanan mengikat `127.0.0.1`, self-hosted, anti-malware; backup terenkripsi & role DB non-superuser — lihat [docs/08](docs/08-database-security.md) dan [docs/14](docs/14-backup-restore.md). |
 
 ---
 

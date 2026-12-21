@@ -1,11 +1,35 @@
-"""Endpoint health & kesiapan infrastruktur."""
+"""Endpoint health & kesiapan infrastruktur.
 
-from fastapi import APIRouter
+`/health` publik (hanya "ok"). Rincian infrastruktur (`/health/infra|providers|status`) hanya
+untuk bot internal (header x-internal-token) atau sesi Super Admin, dan galat dilaporkan
+sebagai nama kelasnya saja; pesan lengkap (host, port, versi) hanya di log server.
+"""
+
+import logging
+
+from fastapi import APIRouter, HTTPException, Request
 
 from app.core.clients import check_llm, check_postgres, check_redis, check_s3
 from app.core.config import DEFAULT_SESSION_SECRET, get_settings
+from app.services.auth import is_internal_service_request, optional_user_from_request
 
 router = APIRouter(tags=["health"])
+logger = logging.getLogger("icalora.health")
+
+
+def require_ops(request: Request) -> None:
+    """Hanya bot internal atau Super Admin yang boleh melihat rincian infrastruktur."""
+    if is_internal_service_request(request):
+        return
+    user = optional_user_from_request(request)
+    if user and user.get("is_admin"):
+        return
+    raise HTTPException(status_code=404, detail="Not Found")
+
+
+def _error_label(name: str, exc: Exception) -> str:
+    logger.warning("Cek %s gagal: %s", name, exc)
+    return f"{type(exc).__name__} (rincian di log server)"
 
 
 @router.get("/health")
@@ -24,13 +48,14 @@ def _infra() -> dict:
         try:
             results[name] = fn()
         except Exception as exc:  # noqa: BLE001
-            results[name] = {"ok": False, "error": str(exc)}
+            results[name] = {"ok": False, "error": _error_label(name, exc)}
     overall = all(r.get("ok") for r in results.values())
     return {"status": "ok" if overall else "degraded", "services": results}
 
 
 @router.get("/health/infra")
-def health_infra() -> dict:
+def health_infra(request: Request) -> dict:
+    require_ops(request)
     return _infra()
 
 
@@ -41,7 +66,7 @@ def _rate_limited_today() -> dict:
 
         return rate_limit_usage()
     except Exception as exc:  # noqa: BLE001
-        return {"error": str(exc)}
+        return {"error": _error_label("rate-limit", exc)}
 
 
 def _websearch() -> dict:
@@ -52,7 +77,11 @@ def _websearch() -> dict:
 
         usage = websearch_usage()
     except Exception as exc:  # noqa: BLE001
-        usage = {"used": -1, "cap": s.online_websearch_monthly_cap, "error": str(exc)}
+        usage = {
+            "used": -1,
+            "cap": s.online_websearch_monthly_cap,
+            "error": _error_label("websearch", exc),
+        }
     if s.tavily_api_key:
         provider = "tavily"
     elif s.brave_api_key:
@@ -82,17 +111,19 @@ def _websearch() -> dict:
 
 
 @router.get("/health/providers")
-def health_providers() -> dict:
+def health_providers(request: Request) -> dict:
+    require_ops(request)
     return _websearch()
 
 
 @router.get("/health/status")
-def health_status() -> dict:
+def health_status(request: Request) -> dict:
     """Ringkasan kesehatan menyeluruh untuk pemantauan (bot/admin).
 
     Menggabungkan: health API, infrastruktur (DB/Redis/S3/LLM), layer
     web-search (kuota + penyedia), dan ringkasan korpus/ingest.
     """
+    require_ops(request)
     infra = _infra()
     websearch = _websearch()
 
@@ -100,9 +131,9 @@ def health_status() -> dict:
     try:
         from app.api.ingest import status as ingest_status
 
-        corpus = ingest_status()
+        corpus = ingest_status(request)
     except Exception as exc:  # noqa: BLE001
-        corpus = {"error": str(exc)}
+        corpus = {"error": _error_label("corpus", exc)}
 
     infra_ok = infra.get("status") == "ok"
     overall = "ok" if infra_ok else "degraded"

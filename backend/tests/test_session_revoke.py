@@ -3,6 +3,7 @@
 import base64
 import collections
 import contextlib
+import datetime
 import re
 import time
 
@@ -48,6 +49,9 @@ class FakeUsersDB:
         self.users = {u["id"]: {**_DEFAULTS, **u} for u in users}
         self.sql: list[str] = []
         self.audit: list = []
+        self.revoked: dict[str, int] = {}  # tabel revoked_session: token_hash -> user_id
+        self.setup_tokens: dict[str, dict] = {}  # tabel password_setup_token
+        self.now = time.time()
 
     @contextlib.contextmanager
     def connect(self):
@@ -62,6 +66,26 @@ class FakeUsersDB:
         return collections.namedtuple("Row", names)(*(user[n] for n in names))
 
     def _find(self, where, params):
+        conds = where.split(" AND NOT EXISTS ")
+        if len(conds) == 2:
+            assert conds[1] == "(SELECT 1 FROM revoked_session WHERE token_hash = :th)", where
+            if params["th"] in self.revoked:
+                return None
+            where = conds[0]
+        if " AND " in where and not where.startswith("lower("):
+            first, rest = where.split(" AND ", 1)
+            u = self._find(first, params)
+            if u is None:
+                return None
+            for cond in rest.split(" AND "):
+                if cond == "COALESCE(is_active, TRUE)":
+                    if not u["is_active"]:
+                        return None
+                    continue
+                col, param = (x.strip() for x in cond.split("=", 1))
+                if u[col] != params[param.lstrip(":")]:
+                    return None
+            return u
         if where == "id = :id":
             return self.users.get(params["id"])
         if where == "email = :email":
@@ -73,17 +97,60 @@ class FakeUsersDB:
             raise AssertionError(f"WHERE tak terduga: {where}")
         return min(hits, key=lambda u: u["id"], default=None)
 
+    def _setup_token_sql(self, sql, params):
+        live = lambda t: t["used_at"] is None and t["expires_at"] > self.now  # noqa: E731
+        if sql.startswith("DELETE FROM password_setup_token WHERE user_id = :uid OR"):
+            self.setup_tokens = {
+                h: t for h, t in self.setup_tokens.items() if t["user_id"] != params["uid"]
+            }
+            return _Result()
+        if sql.startswith("DELETE FROM password_setup_token WHERE user_id = :uid AND"):
+            self.setup_tokens = {
+                h: t for h, t in self.setup_tokens.items()
+                if not (t["user_id"] == params["uid"] and t["used_at"] is None)
+            }
+            return _Result()
+        if sql.startswith("INSERT INTO password_setup_token"):
+            exp = self.now + params["hours"] * 3600
+            self.setup_tokens[params["h"]] = {
+                "user_id": params["uid"], "created_by": params["by"], "expires_at": exp,
+                "used_at": None,
+            }
+            row = collections.namedtuple("Row", "expires_at")(
+                datetime.datetime.fromtimestamp(exp, datetime.timezone.utc)
+            )
+            return _Result(row)
+        t = self.setup_tokens.get(params.get("th"))
+        if sql.startswith("SELECT user_id FROM password_setup_token"):
+            return _Result((t["user_id"],) if t and live(t) else None)
+        if sql.startswith("UPDATE password_setup_token SET used_at = now()"):
+            if not t or not live(t):
+                return _Result()
+            t["used_at"] = self.now
+            return _Result((t["user_id"],))
+        raise AssertionError(f"SQL token tak terduga: {sql}")
+
     def execute(self, stmt, params=None):
         sql = " ".join(str(stmt).split())
         params = params or {}
         self.sql.append(sql)
-        if sql.startswith("ALTER TABLE users ADD COLUMN IF NOT EXISTS"):
+        if sql.startswith(
+            ("ALTER TABLE users ADD COLUMN IF NOT EXISTS", "CREATE TABLE IF NOT EXISTS",
+             "CREATE INDEX IF NOT EXISTS")
+        ):
             return _Result()
+        if sql == "DELETE FROM revoked_session WHERE expires_at < now()":
+            return _Result()
+        if sql.startswith("INSERT INTO revoked_session"):
+            self.revoked.setdefault(params["h"], params["uid"])
+            return _Result()
+        if "password_setup_token" in sql:
+            return self._setup_token_sql(sql, params)
         m = re.fullmatch(r"SELECT (.+?) FROM users WHERE (.+)", sql)
         if m:
             u = self._find(m.group(2), params)
             return _Result(self._row(u, m.group(1)) if u else None)
-        m = re.fullmatch(r"UPDATE users SET (.+?) WHERE (\w+ = :\w+)(?: RETURNING (.+))?", sql)
+        m = re.fullmatch(r"UPDATE users SET (.+?) WHERE (.+?)(?: RETURNING (.+))?", sql)
         if m:
             u = self._find(m.group(2), params)
             if u is None:
@@ -96,12 +163,19 @@ class FakeUsersDB:
                     u[col] += 1
                 elif expr in ("TRUE", "FALSE"):
                     u[col] = expr == "TRUE"
+                elif expr == "NULL":
+                    u[col] = None
             return _Result(self._row(u, m.group(3)) if m.group(3) else None)
         raise AssertionError(f"SQL tak terduga di uji: {sql}")
 
 
 @pytest.fixture
 def db(monkeypatch):
+    return make_fake_db(monkeypatch)
+
+
+def make_fake_db(monkeypatch):
+    """FakeUsersDB baku + tambalan layanan auth/admin (dipakai ulang modul uji lain)."""
     fake = FakeUsersDB(
         {"id": 1, "email": get_settings().admin_email, "is_admin": True, "session_version": 3},
         {"id": 2, "email": "staf@uji.id", "is_staff": True},

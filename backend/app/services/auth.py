@@ -12,6 +12,8 @@ import base64
 import hashlib
 import hmac
 import json
+import os
+import secrets
 import time
 from datetime import datetime, timedelta
 
@@ -71,13 +73,8 @@ def make_session_token(user_id: int, session_version: int = 0) -> str:
     return _sign({"uid": user_id, "exp": exp, "sv": int(session_version)})
 
 
-def session_claims(token: str | None) -> tuple[int, int] | None:
-    """(uid, versi sesi) dari token yang tanda tangannya sah dan belum kedaluwarsa.
-
-    Token lama tanpa klaim "sv" (terbit sebelum fitur cabut sesi) dianggap versi 0, sama
-    dengan DEFAULT kolom users.session_version, jadi tidak ada yang ter-logout saat deploy.
-    Pencabutan (versi berbeda) dicek di get_user(..., session_version=...).
-    """
+def _valid_payload(token: str | None) -> dict | None:
+    """Payload token yang tanda tangannya sah dan belum kedaluwarsa (tanpa cek DB)."""
     if not token or "." not in token:
         return None
     raw, sig = token.rsplit(".", 1)
@@ -86,11 +83,30 @@ def session_claims(token: str | None) -> tuple[int, int] | None:
         return None
     try:
         payload = json.loads(base64.urlsafe_b64decode(raw.encode()).decode())
-        if payload.get("exp", 0) < int(time.time()):
+        if not isinstance(payload, dict) or payload.get("exp", 0) < int(time.time()):
             return None
-        return int(payload["uid"]), int(payload.get("sv", 0))
+        int(payload["uid"]), int(payload.get("sv", 0)), int(payload["exp"])
     except Exception:  # noqa: BLE001
         return None
+    return payload
+
+
+def session_claims(token: str | None) -> tuple[int, int] | None:
+    """(uid, versi sesi) dari token yang tanda tangannya sah dan belum kedaluwarsa.
+
+    Token lama tanpa klaim "sv" (terbit sebelum fitur cabut sesi) dianggap versi 0, sama
+    dengan DEFAULT kolom users.session_version, jadi tidak ada yang ter-logout saat deploy.
+    Pencabutan (versi berbeda / token di-logout) dicek di get_user(..., session_version=...).
+    """
+    payload = _valid_payload(token)
+    if payload is None:
+        return None
+    return int(payload["uid"]), int(payload.get("sv", 0))
+
+
+def token_digest(token: str) -> str:
+    """Sidik token untuk daftar pencabutan (token asli tidak pernah disimpan)."""
+    return hashlib.sha256(token.encode()).hexdigest()
 
 
 def verify_session_token(token: str | None) -> int | None:
@@ -99,13 +115,48 @@ def verify_session_token(token: str | None) -> int | None:
     return claims[0] if claims else None
 
 
+def session_cookie_names() -> tuple[str, ...]:
+    """Nama cookie sesi yang dibaca: nama utama (bisa "__Host-…") lalu nama lama."""
+    primary = settings.session_cookie_name
+    if primary == settings.session_cookie:
+        return (primary,)
+    return (primary, settings.session_cookie)
+
+
+def session_token_from_request(request) -> str | None:
+    cookies = getattr(request, "cookies", None) or {}
+    for name in session_cookie_names():
+        token = cookies.get(name)
+        if token:
+            return token
+    return None
+
+
 def session_user(token: str | None) -> dict | None:
     """User pemilik token sesi yang sah, belum kedaluwarsa, dan belum dicabut."""
     claims = session_claims(token)
     if claims is None:
         return None
     uid, sv = claims
-    return get_user(uid, session_version=sv)
+    return get_user(uid, session_version=sv, token=token)
+
+
+def revoke_session_token(token: str | None) -> bool:
+    """Cabut SATU token (logout perangkat ini) sampai masa berlakunya habis."""
+    payload = _valid_payload(token)
+    if payload is None or not token:
+        return False
+    ensure_user_schema()
+    with engine.begin() as c:
+        c.execute(text("DELETE FROM revoked_session WHERE expires_at < now()"))
+        c.execute(
+            text(
+                "INSERT INTO revoked_session (token_hash, user_id, expires_at) "
+                "VALUES (:h, :uid, to_timestamp(:exp)) ON CONFLICT (token_hash) DO NOTHING"
+            ),
+            {"h": token_digest(token), "uid": int(payload["uid"]), "exp": int(payload["exp"])},
+        )
+    return True
 
 
 def revoke_user_sessions(user_id: int) -> int | None:
@@ -196,13 +247,34 @@ def ensure_user_schema() -> None:
                 "session_version INTEGER NOT NULL DEFAULT 0"
             )
         )
+        # Token yang di-logout (per perangkat) sampai kedaluwarsa; hanya sidik SHA-256.
+        c.execute(
+            text(
+                "CREATE TABLE IF NOT EXISTS revoked_session ("
+                "token_hash text PRIMARY KEY, user_id bigint, "
+                "expires_at timestamptz NOT NULL)"
+            )
+        )
+        c.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS idx_revoked_session_expires "
+                "ON revoked_session(expires_at)"
+            )
+        )
+        # Tautan atur-sandi sekali pakai (dibuat Super Admin); hanya sidik SHA-256 token.
+        c.execute(
+            text(
+                "CREATE TABLE IF NOT EXISTS password_setup_token ("
+                "token_hash text PRIMARY KEY, user_id bigint NOT NULL, created_by bigint, "
+                "created_at timestamptz NOT NULL DEFAULT now(), "
+                "expires_at timestamptz NOT NULL, used_at timestamptz)"
+            )
+        )
     _user_schema_ready = True
 
 
 def generate_password(length: int = 12) -> str:
     """Buat kata sandi acak mudah-dibaca (tanpa karakter ambigu)."""
-    import secrets
-
     alphabet = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     return "".join(secrets.choice(alphabet) for _ in range(length))
 
@@ -226,8 +298,156 @@ def set_user_password(user_id: int, password: str) -> int | None:
     return int(r.session_version) if r else None
 
 
+def clear_user_password(user_id: int) -> int | None:
+    """Hapus kata sandi login pengguna dan cabut semua sesinya (sebelum tautan atur-sandi).
+
+    Mengembalikan versi sesi baru, atau None bila user tidak ada.
+    """
+    ensure_user_schema()
+    with engine.begin() as c:
+        r = c.execute(
+            text(
+                "UPDATE users SET password_hash = NULL, session_version = session_version + 1 "
+                "WHERE id = :id RETURNING session_version"
+            ),
+            {"id": user_id},
+        ).first()
+    return int(r.session_version) if r else None
+
+
+def create_password_setup_token(
+    user_id: int, created_by: int | None, ttl_hours: int
+) -> tuple[str, datetime | None]:
+    """Buat token atur-sandi sekali pakai; tautan lama pengguna ini ikut dibatalkan.
+
+    Yang disimpan hanya SHA-256 token, jadi isi DB/backup tidak bisa dipakai sebagai tautan.
+    """
+    ensure_user_schema()
+    token = secrets.token_urlsafe(32)
+    hours = max(1, min(int(ttl_hours or 24), 24 * 7))
+    with engine.begin() as c:
+        c.execute(
+            text(
+                "DELETE FROM password_setup_token WHERE user_id = :uid "
+                "OR expires_at < now() - interval '7 days'"
+            ),
+            {"uid": user_id},
+        )
+        r = c.execute(
+            text(
+                "INSERT INTO password_setup_token (token_hash, user_id, created_by, expires_at) "
+                "VALUES (:h, :uid, :by, now() + make_interval(hours => :hours)) "
+                "RETURNING expires_at"
+            ),
+            {"h": token_digest(token), "uid": user_id, "by": created_by, "hours": hours},
+        ).first()
+    return token, (r[0] if r else None)
+
+
+def consume_password_setup_token(token: str, new_password: str) -> int | None:
+    """Pakai token atur-sandi: simpan kata sandi baru dan cabut semua sesi pengguna.
+
+    Mengembalikan user_id, atau None bila token tidak dikenal, sudah dipakai, kedaluwarsa,
+    atau akunnya nonaktif. Token selalu habis setelah satu kali dicoba dengan benar.
+    """
+    if not token or len(token) > 200:
+        return None
+    ensure_user_schema()
+    th = token_digest(token)
+    with engine.connect() as c:
+        live = c.execute(
+            text(
+                "SELECT user_id FROM password_setup_token "
+                "WHERE token_hash = :th AND used_at IS NULL AND expires_at > now()"
+            ),
+            {"th": th},
+        ).first()
+    if live is None:
+        return None  # tanpa hashing: tebakan token tidak membebani CPU
+    h = _hash_password(new_password)
+    with engine.begin() as c:
+        r = c.execute(
+            text(
+                "UPDATE password_setup_token SET used_at = now() "
+                "WHERE token_hash = :th AND used_at IS NULL AND expires_at > now() "
+                "RETURNING user_id"
+            ),
+            {"th": th},
+        ).first()
+        if r is None:
+            return None
+        uid = int(r[0])
+        done = c.execute(
+            text(
+                "UPDATE users SET password_hash = :h, session_version = session_version + 1 "
+                "WHERE id = :id AND COALESCE(is_active, TRUE) RETURNING id"
+            ),
+            {"h": h, "id": uid},
+        ).first()
+        c.execute(
+            text("DELETE FROM password_setup_token WHERE user_id = :uid AND used_at IS NULL"),
+            {"uid": uid},
+        )
+    return uid if done else None
+
+
+# PBKDF2-HMAC-SHA256: parameter tersimpan di string hash ("pbkdf2_sha256$iterasi$garam$hash"),
+# jadi hash lama (200.000 iterasi) tetap bisa diverifikasi lalu di-hash ulang saat login.
+_PBKDF2_ALGO = "pbkdf2_sha256"
+MIN_PBKDF2_ITERATIONS = 600_000
+_MAX_PBKDF2_ITERATIONS = 10_000_000
+
+
+def _pbkdf2_iterations() -> int:
+    return max(MIN_PBKDF2_ITERATIONS, int(settings.password_pbkdf2_iterations or 0))
+
+
+def _hash_password(password: str) -> str:
+    """Hash kata sandi dengan PBKDF2-HMAC-SHA256 (stdlib, bergaram, >= 600.000 iterasi)."""
+    salt = os.urandom(16)
+    iterations = _pbkdf2_iterations()
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
+    return f"{_PBKDF2_ALGO}${iterations}${salt.hex()}${dk.hex()}"
+
+
+def _verify_password_hash(password: str, stored: str) -> bool:
+    try:
+        algo, iter_s, salt_hex, hash_hex = stored.split("$", 3)
+        iterations = int(iter_s)
+        if algo != _PBKDF2_ALGO or not 1 <= iterations <= _MAX_PBKDF2_ITERATIONS:
+            return False
+        dk = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), iterations
+        )
+        return hmac.compare_digest(dk.hex(), hash_hex)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def password_needs_rehash(stored: str | None) -> bool:
+    """True bila hash memakai parameter lebih lemah dari setelan sekarang."""
+    try:
+        algo, iter_s, _salt, _hash = (stored or "").split("$", 3)
+        return algo != _PBKDF2_ALGO or int(iter_s) < _pbkdf2_iterations()
+    except ValueError:
+        return False
+
+
+_DUMMY_HASH: list[str] = []
+
+
+def _dummy_password_check(password: str) -> None:
+    """Samakan waktu respons untuk email tak terdaftar/tanpa sandi (anti enumerasi akun)."""
+    if not _DUMMY_HASH:
+        _DUMMY_HASH.append(_hash_password(secrets.token_urlsafe(16)))
+    _verify_password_hash(password, _DUMMY_HASH[0])
+
+
 def verify_user_login(email: str, password: str) -> dict | None:
-    """Verifikasi login email+kata sandi; kembalikan user bila cocok."""
+    """Verifikasi login email+kata sandi; kembalikan user bila cocok.
+
+    Hash berparameter lama di-hash ulang dengan parameter sekarang setelah login berhasil.
+    """
     if not email or not password:
         return None
     ensure_user_schema()
@@ -241,36 +461,23 @@ def verify_user_login(email: str, password: str) -> dict | None:
             ),
             {"email": email},
         ).first()
-    if r is None or not r.password_hash:
-        return None
-    if not bool(getattr(r, "is_active", True)):
+    if r is None or not r.password_hash or not bool(getattr(r, "is_active", True)):
+        _dummy_password_check(password)
         return None
     if not _verify_password_hash(password, r.password_hash):
         return None
     with engine.begin() as c:
         c.execute(text("UPDATE users SET last_login_at = now() WHERE id = :id"), {"id": r.id})
+        if password_needs_rehash(r.password_hash):
+            # Bersyarat hash lama: tidak menimpa sandi yang baru saja diganti di tempat lain.
+            c.execute(
+                text(
+                    "UPDATE users SET password_hash = :h "
+                    "WHERE id = :id AND password_hash = :old"
+                ),
+                {"h": _hash_password(password), "id": r.id, "old": r.password_hash},
+            )
     return _row_to_user(r)
-
-
-def _hash_password(password: str) -> str:
-    """Hash kata sandi dengan PBKDF2-HMAC-SHA256 (stdlib, bergaram)."""
-    salt = __import__("os").urandom(16)
-    iterations = 200_000
-    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
-    return f"pbkdf2_sha256${iterations}${salt.hex()}${dk.hex()}"
-
-
-def _verify_password_hash(password: str, stored: str) -> bool:
-    try:
-        algo, iter_s, salt_hex, hash_hex = stored.split("$", 3)
-        if algo != "pbkdf2_sha256":
-            return False
-        dk = hashlib.pbkdf2_hmac(
-            "sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), int(iter_s)
-        )
-        return hmac.compare_digest(dk.hex(), hash_hex)
-    except Exception:  # noqa: BLE001
-        return False
 
 
 def _admin_password_hash() -> str | None:
@@ -290,14 +497,27 @@ def admin_configured() -> bool:
 
 
 def verify_admin_password(password: str) -> bool:
-    """Verifikasi kata sandi admin: utamakan hash DB, fallback ke env."""
+    """Verifikasi kata sandi admin: utamakan hash DB, fallback ke env.
+
+    Hash DB berparameter lama di-hash ulang setelah verifikasi berhasil (sesi tidak dicabut).
+    """
     if not password:
         return False
     stored = _admin_password_hash()
     if stored is not None:
-        return _verify_password_hash(password, stored)
+        ok = _verify_password_hash(password, stored)
+        if ok and password_needs_rehash(stored):
+            with engine.begin() as c:
+                c.execute(
+                    text(
+                        "UPDATE users SET admin_password_hash = :h "
+                        "WHERE email = :email AND admin_password_hash = :old"
+                    ),
+                    {"h": _hash_password(password), "email": settings.admin_email, "old": stored},
+                )
+        return ok
     if settings.admin_password:
-        return hmac.compare_digest(password, settings.admin_password)
+        return hmac.compare_digest(password.encode(), settings.admin_password.encode())
     return False
 
 
@@ -315,23 +535,29 @@ def set_admin_password(new_password: str) -> None:
         )
 
 
-def get_user(user_id: int, session_version: int | None = None) -> dict | None:
+def get_user(
+    user_id: int, session_version: int | None = None, token: str | None = None
+) -> dict | None:
     """Ambil user berdasarkan id.
 
     Bila `session_version` diisi (klaim token sesi), user hanya dikembalikan jika sama
-    dengan users.session_version; token yang sudah dicabut ditolak. Cek ini menumpang
-    query primary key yang memang sudah berjalan tiap request (tanpa query tambahan).
+    dengan users.session_version; bila `token` diisi, token yang sudah di-logout ditolak.
+    Kedua cek menumpang query primary key yang memang sudah berjalan tiap request.
     """
     ensure_user_schema()
+    sql = (
+        "SELECT id, email, name, picture, token_balance, is_demo, is_admin, is_staff, "
+        "COALESCE(is_active, TRUE) AS is_active, session_version "
+        "FROM users WHERE id = :id"
+    )
+    params: dict = {"id": user_id}
+    if token:
+        sql += (
+            " AND NOT EXISTS (SELECT 1 FROM revoked_session WHERE token_hash = :th)"
+        )
+        params["th"] = token_digest(token)
     with engine.connect() as c:
-        r = c.execute(
-            text(
-                "SELECT id, email, name, picture, token_balance, is_demo, is_admin, is_staff, "
-                "COALESCE(is_active, TRUE) AS is_active, session_version "
-                "FROM users WHERE id = :id"
-            ),
-            {"id": user_id},
-        ).first()
+        r = c.execute(text(sql), params).first()
     if r is None:
         return None
     if session_version is not None and int(r.session_version) != int(session_version):
@@ -352,12 +578,14 @@ def internal_service_token() -> str:
 
 def is_internal_service_request(request) -> bool:
     sent = request.headers.get("x-internal-token", "")
-    return bool(sent) and hmac.compare_digest(sent, internal_service_token())
+    return bool(sent) and hmac.compare_digest(
+        sent.encode("utf-8", "surrogateescape"), internal_service_token().encode()
+    )
 
 
 def optional_user_from_request(request) -> dict | None:
     """Ambil user dari cookie sesi jika ada (tanpa memaksa login); sesi dicabut = None."""
-    return session_user(request.cookies.get(settings.session_cookie))
+    return session_user(session_token_from_request(request))
 
 
 class RegistrationClosed(Exception):

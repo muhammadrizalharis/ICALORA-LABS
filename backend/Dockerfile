@@ -1,10 +1,12 @@
 # ICALORA-LABS backend (FastAPI/uvicorn) + bot Telegram.
 # Image tunggal dipakai dua service (backend & bot) dengan perintah berbeda.
-FROM python:3.12-slim AS base
+# Base image dipin per digest (diperbarui Dependabot setelah masa tunggu).
+FROM python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14 AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
 
 # Dependensi sistem:
 # - WeasyPrint butuh pango/cairo/gdk-pixbuf/ffi + font untuk render PDF HTML
@@ -18,11 +20,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Install dependency Python lebih dulu (layer cache) lalu kode.
-COPY pyproject.toml ./
+# Dependensi Python dari lock ber-hash (pip-compile --generate-hashes; lihat
+# docs/dependency-lock.md): versi & hash SHA-256 persis, hanya wheel (tidak ada build sdist /
+# skrip setup.py), tanpa resolusi ulang (--no-deps). Paket aplikasi sendiri TIDAK di-install:
+# kode dijalankan langsung dari /app (uvicorn / python -m menambahkan direktori kerja).
+COPY requirements-bootstrap.txt requirements.txt ./
+RUN pip install --require-hashes --only-binary=:all: --no-deps -r requirements-bootstrap.txt \
+    && pip install --require-hashes --only-binary=:all: --no-deps -r requirements.txt \
+    && pip check
 COPY app ./app
-# pip bawaan image dinaikkan dulu ke versi yang sudah ditambal (>= 26.2).
-RUN pip install --no-cache-dir --upgrade "pip>=26.2" && pip install --no-cache-dir .
 
 # Buat folder log (dipakai beberapa modul) dan user non-root.
 RUN mkdir -p /app/.logs && useradd -m -u 10001 appuser && chown -R appuser /app

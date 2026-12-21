@@ -23,6 +23,7 @@ Fitur di-cache ke JSONL bertahap -> aman terhadap gangguan (resume).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -508,6 +509,38 @@ def cmd_generate(args) -> None:
         fh.close()
 
 
+def _provenance(cache_path: Path) -> dict:
+    """Jejak asal model: SHA-256 dataset latih + digest model generator kelas "AI".
+
+    Sampel AI dibuat oleh model di instance Ollama bersama yang bisa ditimpa pihak lain;
+    dengan jejak ini model detektor bisa diaudit/dilatih ulang bila generator diracuni.
+    """
+    digest = hashlib.sha256()
+    gens: set[str] = set()
+    with cache_path.open("rb") as fh:
+        for line in fh:
+            digest.update(line)
+            if b'"gen"' in line:
+                try:
+                    gen = json.loads(line).get("gen")
+                except ValueError:
+                    gen = None
+                if gen:
+                    gens.add(str(gen))
+    tags: dict[str, str | None] = {}
+    try:
+        resp = httpx.get(f"{_SHARED}/api/tags", timeout=10)
+        tags = {m.get("name"): m.get("digest") for m in resp.json().get("models", [])}
+    except Exception:  # noqa: BLE001 - digest best-effort; hash dataset tetap tercatat
+        pass
+    return {
+        "dataset_file": cache_path.name,
+        "dataset_sha256": digest.hexdigest(),
+        "generator_models": {g: tags.get(g) for g in sorted(gens)},
+        "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+
+
 def cmd_finalize(args) -> None:
     rng = random.Random(args.seed)
     X, y, _ = _load_cache()
@@ -534,6 +567,7 @@ def cmd_finalize(args) -> None:
     model.meta["validation"] = metrics
     model.meta["n_human"] = len(y) - pos
     model.meta["n_ai"] = pos
+    model.meta["provenance"] = _provenance(_CACHE_PATH)
     save(model)
 
     print("[fin] === VALIDASI (held-out) ===", flush=True)
@@ -714,6 +748,7 @@ def cmd_finalize_emb(args) -> None:
     model.meta["n_ai"] = pos
     model.meta["kind"] = "stat+emb"
     model.meta["emb_dim"] = EMB_DIM
+    model.meta["provenance"] = _provenance(_EMB_CACHE_PATH)
     save(model, EMB_MODEL_PATH)
 
     print("[fin-emb] === VALIDASI (held-out) ===", flush=True)

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 import secrets
 import urllib.parse
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -18,9 +20,11 @@ from app.services import auth as svc
 from app.services import billing as billing_svc
 from app.services import email as email_svc
 from app.services import login_guard as guard
+from app.services import notify
 
 settings = get_settings()
 router = APIRouter(prefix="/auth", tags=["auth"])
+logger = logging.getLogger("icalora.auth")
 
 
 class AdminLoginIn(BaseModel):
@@ -38,6 +42,11 @@ class PasswordLoginIn(BaseModel):
     password: str
 
 
+class SetPasswordIn(BaseModel):
+    token: str = Field(min_length=20, max_length=200)
+    new_password: str = Field(max_length=256)
+
+
 class AdminUserPatchIn(BaseModel):
     token_balance: int | None = None
     is_staff: bool | None = None  # peran "Admin" (admin biasa); hanya Super Admin yang bisa
@@ -48,6 +57,8 @@ class AdminUserPatchIn(BaseModel):
 class AdminTokenIn(BaseModel):
     add: int | None = Field(default=None, ge=1)  # tambah saldo (admin biasa & super)
     set: int | None = Field(default=None, ge=0)  # tetapkan saldo (hanya super)
+    # ID transaksi DANA/bank; bonus referral hanya cair untuk top-up berreferensi.
+    payment_ref: str | None = Field(default=None, max_length=120)
 
 
 class AdminSettingsIn(BaseModel):
@@ -67,6 +78,16 @@ class AdminSettingsIn(BaseModel):
 class AdminSubscriptionIn(BaseModel):
     days: int | None = Field(default=None, ge=1, le=366)  # kosong = durasi paket
     cancel: bool = False
+    # Wajib untuk admin biasa; bonus referral hanya cair bila diisi.
+    payment_ref: str | None = Field(default=None, max_length=120)
+
+
+# Admin biasa hanya boleh memperpanjang langganan yang sisa masanya <= ini (anti menumpuk).
+STAFF_RENEW_WINDOW_DAYS = 7
+# Pengaturan yang mengubah uang/tujuan bayar: selalu diaudit DAN dikabarkan ke pemilik.
+_SENSITIVE_SETTINGS = ("payment_info", "packages", "tool_costs", "default_tool_cost",
+                       "token_enforcement", "default_token_grant")
+MIN_USER_PASSWORD_LEN = 10
 
 GOOGLE_AUTH = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN = "https://oauth2.googleapis.com/token"  # noqa: S105
@@ -74,24 +95,46 @@ GOOGLE_USERINFO = "https://openidconnect.googleapis.com/v1/userinfo"
 
 
 def _set_session(resp: Response, user_id: int, session_version: int = 0) -> None:
-    """Pasang cookie sesi; `session_version` = users.session_version saat ini (klaim "sv")."""
+    """Pasang cookie sesi; `session_version` = users.session_version saat ini (klaim "sv").
+
+    Secure/"__Host-" mengikuti SESSION_COOKIE_SECURE; cookie nama lama (tanpa prefiks)
+    dihapus agar tidak ada salinan sesi tanpa Secure yang tertinggal di browser.
+    """
+    name = settings.session_cookie_name
     resp.set_cookie(
-        key=settings.session_cookie,
+        key=name,
         value=svc.make_session_token(user_id, session_version),
         max_age=settings.session_ttl_days * 86400,
         httponly=True,
+        secure=settings.cookie_secure,
         samesite="lax",
         path="/",
     )
+    if name != settings.session_cookie:
+        resp.delete_cookie(settings.session_cookie, path="/", samesite="lax")
+
+
+def _clear_session(resp: Response) -> None:
+    """Hapus cookie sesi (nama utama & nama lama) di browser ini."""
+    for name in svc.session_cookie_names():
+        resp.delete_cookie(
+            name, path="/", secure=name.startswith("__Host-") or settings.cookie_secure,
+            httponly=True, samesite="lax",
+        )
+
+
+def _oauth_state_cookie() -> str:
+    return settings.cookie_name("oauth_state")
 
 
 def current_user(request: Request) -> dict:
-    claims = svc.session_claims(request.cookies.get(settings.session_cookie))
+    token = svc.session_token_from_request(request)
+    claims = svc.session_claims(token)
     if not claims:
         raise HTTPException(status_code=401, detail="Belum login.")
     uid, sv = claims
-    # None juga bila sesi sudah dicabut (versi sesi di token != versi tersimpan).
-    user = svc.get_user(uid, session_version=sv)
+    # None juga bila sesi sudah dicabut (versi sesi beda) atau token ini sudah di-logout.
+    user = svc.get_user(uid, session_version=sv, token=token)
     if not user:
         raise HTTPException(status_code=401, detail="Sesi tidak valid.")
     if not user.get("is_active", True) and not user.get("is_admin"):
@@ -100,7 +143,7 @@ def current_user(request: Request) -> dict:
 
 
 def optional_user(request: Request) -> dict | None:
-    user = svc.session_user(request.cookies.get(settings.session_cookie))
+    user = svc.session_user(svc.session_token_from_request(request))
     if user and not user.get("is_active", True) and not user.get("is_admin"):
         return None
     return user
@@ -164,11 +207,13 @@ def password_login(body: PasswordLoginIn, request: Request, response: Response) 
 
 @router.post("/reset-password")
 async def reset_password(request: Request, response: Response) -> dict:
-    """Buat kata sandi baru untuk pengguna aktif: tampil sekali + kirim email.
+    """Buat kata sandi baru untuk pengguna aktif: tampil SEKALI di layar perangkat ini.
 
-    Semua sesi lama pengguna dicabut; perangkat ini tetap login dengan cookie baru."""
+    Kata sandi TIDAK dikirim lewat email (salinannya akan tersimpan di folder Terkirim);
+    email hanya berisi pemberitahuan. Semua sesi lama pengguna dicabut; perangkat ini tetap
+    login dengan cookie baru."""
     user = current_user(request)
-    new_pw = svc.generate_password(12)
+    new_pw = svc.generate_password(16)
     sv = svc.set_user_password(user["id"], new_pw)
     if sv is not None:
         _set_session(response, user["id"], sv)
@@ -177,10 +222,11 @@ async def reset_password(request: Request, response: Response) -> dict:
     to = user.get("email")
     if to and email_svc.smtp_configured():
         try:
-            await run_in_threadpool(email_svc.send_new_password, to, user.get("name"), new_pw)
+            await run_in_threadpool(email_svc.send_password_changed_notice, to, user.get("name"))
             emailed = True
         except Exception as exc:  # noqa: BLE001
-            email_error = str(exc)
+            logger.warning("Email pemberitahuan sandi gagal (%s).", type(exc).__name__)
+            email_error = "Pemberitahuan email gagal dikirim."
     elif not email_svc.smtp_configured():
         email_error = "Email server belum dikonfigurasi."
     elif not to:
@@ -191,7 +237,38 @@ async def reset_password(request: Request, response: Response) -> dict:
         "email": to,
         "emailed": emailed,
         "email_error": email_error,
+        "password_emailed": False,
     }
+
+
+@router.post("/set-password")
+def set_password_with_link(body: SetPasswordIn, request: Request) -> dict:
+    """Atur kata sandi lewat tautan sekali pakai dari Super Admin (tanpa login).
+
+    Dibatasi per IP seperti login; token salah/kedaluwarsa/terpakai ditolak dengan pesan sama.
+    Semua sesi pengguna dicabut; pengguna lalu masuk dengan email + kata sandi barunya."""
+    ip = guard.client_ip(request)
+    guard.check((guard.LOGIN_PER_IP, ip))
+    new_pw = body.new_password or ""
+    if len(new_pw) < MIN_USER_PASSWORD_LEN or not new_pw.strip():
+        raise HTTPException(
+            status_code=422,
+            detail=f"Kata sandi baru minimal {MIN_USER_PASSWORD_LEN} karakter.",
+        )
+    uid = svc.consume_password_setup_token(body.token.strip(), new_pw)
+    if uid is None:
+        guard.LOGIN_PER_IP.fail(ip)
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Tautan tidak valid, sudah dipakai, atau kedaluwarsa. "
+                "Minta tautan baru ke admin."
+            ),
+        )
+    target = admin_svc.get_admin_user(uid)
+    if target:
+        admin_svc.record_audit(target, "user.password_set_via_link", target)
+    return {"ok": True}
 
 
 @router.post("/admin-login")
@@ -238,8 +315,11 @@ def admin_password(body: AdminPasswordIn, request: Request, response: Response) 
 
 
 @router.post("/logout")
-def logout(response: Response) -> dict:
-    response.delete_cookie(settings.session_cookie, path="/")
+def logout(request: Request, response: Response) -> dict:
+    """Logout perangkat ini: token yang dikirim dicabut di server (bukan hanya cookie dihapus),
+    jadi salinan cookie yang tercuri ikut tidak berlaku. Sesi di perangkat lain tetap."""
+    svc.revoke_session_token(svc.session_token_from_request(request))
+    _clear_session(response)
     return {"ok": True}
 
 
@@ -248,7 +328,7 @@ def logout_all(request: Request, response: Response) -> dict:
     """Logout semua perangkat: cabut semua sesi pengguna ini, termasuk perangkat ini."""
     user = current_user(request)
     svc.revoke_user_sessions(user["id"])
-    response.delete_cookie(settings.session_cookie, path="/")
+    _clear_session(response)
     return {"ok": True}
 
 
@@ -268,20 +348,33 @@ def google_login() -> RedirectResponse:
     }
     url = f"{GOOGLE_AUTH}?{urllib.parse.urlencode(params)}"
     resp = RedirectResponse(url)
-    resp.set_cookie("oauth_state", state, max_age=600, httponly=True, samesite="lax", path="/")
+    resp.set_cookie(
+        _oauth_state_cookie(), state, max_age=600, httponly=True,
+        secure=settings.cookie_secure, samesite="lax", path="/",
+    )
     return resp
+
+
+def _clear_oauth_state(resp: Response) -> None:
+    resp.delete_cookie(
+        _oauth_state_cookie(), path="/", secure=settings.cookie_secure, httponly=True,
+        samesite="lax",
+    )
 
 
 @router.get("/google/callback")
 def google_callback(
+    request: Request,
     code: str | None = None,
     state: str | None = None,
-    oauth_state: str | None = Cookie(default=None),
     icalora_ref: str | None = Cookie(default=None),
 ) -> RedirectResponse:
     if not code:
         raise HTTPException(status_code=400, detail="Kode otorisasi tidak ada.")
-    if not oauth_state or state != oauth_state:
+    oauth_state = request.cookies.get(_oauth_state_cookie())
+    if not oauth_state or not state or not secrets.compare_digest(
+        state.encode(), oauth_state.encode()
+    ):
         raise HTTPException(status_code=400, detail="State OAuth tidak cocok.")
     try:
         with httpx.Client(timeout=20) as client:
@@ -303,7 +396,7 @@ def google_callback(
             info.raise_for_status()
             data = info.json()
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"Gagal login Google: {exc}") from exc
+        raise HTTPException(status_code=502, detail="Gagal login Google. Coba lagi.") from exc
 
     try:
         user = svc.upsert_google_user(
@@ -314,7 +407,7 @@ def google_callback(
         )
     except svc.RegistrationClosed:
         resp = RedirectResponse(f"{settings.frontend_base_url}/login?error=registration_closed")
-        resp.delete_cookie("oauth_state", path="/")
+        _clear_oauth_state(resp)
         return resp
     if icalora_ref:
         try:
@@ -323,7 +416,7 @@ def google_callback(
             pass
     resp = RedirectResponse(f"{settings.frontend_base_url}/dashboard")
     _set_session(resp, user["id"], user.get("session_version", 0))
-    resp.delete_cookie("oauth_state", path="/")
+    _clear_oauth_state(resp)
     resp.delete_cookie("icalora_ref", path="/")
     return resp
 
@@ -421,11 +514,13 @@ def admin_give_tokens(user_id: int, body: AdminTokenIn, request: Request) -> dic
             )
     if target["is_demo"]:
         raise HTTPException(status_code=400, detail="Akun demo sudah tak terbatas.")
+    ref = (body.payment_ref or "").strip() or None
     if body.add is not None:
         new_balance = admin_svc.add_tokens(user_id, body.add)
-        detail = {"add": body.add, "balance_before": target["token_balance"]}
+        detail = {"add": body.add, "balance_before": target["token_balance"], "payment_ref": ref}
         action = "tokens.add"
-        reward = billing_svc.on_topup(user_id, body.add)
+        # Bonus referral hanya untuk top-up yang punya referensi pembayaran (bukan saldo gratis).
+        reward = billing_svc.on_topup(user_id, body.add) if ref else None
         if reward:
             detail["referral_bonus"] = reward
             new_balance = (admin_svc.get_admin_user(user_id) or {}).get(
@@ -440,25 +535,74 @@ def admin_give_tokens(user_id: int, body: AdminTokenIn, request: Request) -> dic
     return {"ok": True, "user_id": user_id, "token_balance": new_balance}
 
 
+def _sub_remaining_days(sub_until: str | None) -> float:
+    if not sub_until:
+        return 0.0
+    try:
+        end = datetime.fromisoformat(sub_until)
+    except ValueError:
+        return 0.0
+    if end.tzinfo is None:
+        end = end.replace(tzinfo=timezone.utc)
+    return max(0.0, (end - datetime.now(timezone.utc)).total_seconds() / 86400)
+
+
 @router.post("/admin/users/{user_id}/subscription")
 def admin_subscription(user_id: int, body: AdminSubscriptionIn, request: Request) -> dict:
-    """Aktifkan/perpanjang langganan setelah pembayaran dikonfirmasi (admin & super)."""
+    """Aktifkan/perpanjang langganan setelah pembayaran dikonfirmasi (admin & super).
+
+    Admin biasa: hanya untuk pengguna biasa (bukan diri sendiri/sesama admin), maksimal satu
+    periode paket, wajib referensi pembayaran, dan hanya bila sisa langganan <= 7 hari.
+    Bonus referral hanya cair bila referensi pembayaran diisi."""
     actor = require_staff(request)
+    is_super = bool(actor.get("is_admin"))
     target = admin_svc.get_admin_user(user_id)
     if not target:
         raise HTTPException(status_code=404, detail="Pengguna tidak ditemukan.")
     if target["is_demo"]:
         raise HTTPException(status_code=400, detail="Akun demo sudah tak terbatas.")
+    if not is_super:
+        if user_id == actor["id"]:
+            raise HTTPException(
+                status_code=403, detail="Tidak bisa mengaktifkan langganan untuk diri sendiri."
+            )
+        if target["is_admin"] or target["is_staff"]:
+            raise HTTPException(
+                status_code=403,
+                detail="Admin biasa hanya bisa mengelola langganan pengguna biasa.",
+            )
     if body.cancel:
-        if not actor.get("is_admin"):
+        if not is_super:
             raise HTTPException(status_code=403, detail="Hanya Super Admin yang bisa membatalkan.")
         billing_svc.cancel_subscription(user_id)
         admin_svc.record_audit(actor, "subscription.cancel", target)
         return {"ok": True, "user_id": user_id, "sub_until": None}
-    days = body.days or billing_svc.packages()["subscription_days"]
+    pkg = billing_svc.packages()
+    pkg_days = int(pkg["subscription_days"])
+    days = body.days or pkg_days
+    ref = (body.payment_ref or "").strip() or None
+    if not is_super:
+        if days > pkg_days:
+            raise HTTPException(
+                status_code=403, detail=f"Admin biasa maksimal {pkg_days} hari per aktivasi."
+            )
+        if not ref:
+            raise HTTPException(
+                status_code=422,
+                detail="Isi referensi pembayaran (ID transaksi DANA/bank) sebelum mengaktifkan.",
+            )
+        left = _sub_remaining_days(target.get("sub_until"))
+        if left > STAFF_RENEW_WINDOW_DAYS:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    f"Langganan masih aktif {int(left)} hari; perpanjangan lebih awal hanya "
+                    "oleh Super Admin."
+                ),
+            )
     until = billing_svc.activate_subscription(user_id, days)
-    detail: dict[str, Any] = {"days": days, "sub_until": until}
-    reward = billing_svc.on_topup(user_id, billing_svc.packages()["subscription_price"])
+    detail: dict[str, Any] = {"days": days, "sub_until": until, "payment_ref": ref}
+    reward = billing_svc.on_topup(user_id, pkg["subscription_price"]) if ref else None
     if reward:
         detail["referral_bonus"] = reward
     admin_svc.record_audit(actor, "subscription.activate", target, detail)
@@ -488,18 +632,47 @@ def admin_user_history(
 
 
 @router.post("/admin/users/{user_id}/reset-password")
-def admin_reset_user_password(user_id: int, request: Request, response: Response) -> dict:
-    """Kata sandi baru untuk pengguna; semua sesi login pengguna itu ikut dicabut."""
+async def admin_reset_user_password(user_id: int, request: Request, response: Response) -> dict:
+    """Reset kata sandi pengguna lewat TAUTAN atur-sandi sekali pakai (bukan sandi polos).
+
+    Sandi lama langsung tidak berlaku dan semua sesi pengguna dicabut. Tautan (berlaku
+    PASSWORD_LINK_TTL_HOURS) dikirim ke email terdaftar pengguna bila SMTP aktif, dan
+    ditampilkan sekali ke Super Admin untuk dikirim lewat kanal resmi bila email gagal."""
     admin = require_admin(request)
     target = admin_svc.get_admin_user(user_id)
     if not target:
         raise HTTPException(status_code=404, detail="Pengguna tidak ditemukan.")
-    new_pw = svc.generate_password(12)
-    sv = svc.set_user_password(user_id, new_pw)
-    if user_id == admin["id"] and sv is not None:
+    sv = svc.clear_user_password(user_id)
+    if sv is None:
+        raise HTTPException(status_code=404, detail="Pengguna tidak ditemukan.")
+    if user_id == admin["id"]:
         _set_session(response, user_id, sv)  # admin tetap login di perangkat ini
-    admin_svc.record_audit(admin, "user.reset_password", target)
-    return {"ok": True, "password": new_pw, "email": target.get("email")}
+    ttl = max(1, int(settings.password_link_ttl_hours))
+    token, expires_at = svc.create_password_setup_token(user_id, admin["id"], ttl)
+    url = f"{settings.frontend_base_url.rstrip('/')}/atur-sandi#token={token}"
+    emailed = False
+    email_error: str | None = None
+    to = target.get("email")
+    if to and email_svc.smtp_configured():
+        try:
+            await run_in_threadpool(
+                email_svc.send_password_setup_link, to, target.get("name"), url, ttl
+            )
+            emailed = True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Email tautan atur-sandi gagal (%s).", type(exc).__name__)
+            email_error = "Email tautan gagal dikirim."
+    elif not email_svc.smtp_configured():
+        email_error = "Email server belum dikonfigurasi."
+    admin_svc.record_audit(admin, "user.reset_password", target, {"emailed": emailed})
+    return {
+        "ok": True,
+        "reset_url": url,
+        "expires_at": expires_at.isoformat() if expires_at else None,
+        "email": to,
+        "emailed": emailed,
+        "email_error": email_error,
+    }
 
 
 @router.post("/admin/users/{user_id}/revoke-sessions")
@@ -512,7 +685,7 @@ def admin_revoke_user_sessions(user_id: int, request: Request, response: Respons
     if svc.revoke_user_sessions(user_id) is None:
         raise HTTPException(status_code=404, detail="Pengguna tidak ditemukan.")
     if user_id == admin["id"]:
-        response.delete_cookie(settings.session_cookie, path="/")
+        _clear_session(response)
     admin_svc.record_audit(admin, "user.revoke_sessions", target)
     return {"ok": True, "user_id": user_id}
 
@@ -544,6 +717,27 @@ def admin_get_settings(request: Request) -> dict:
 
 @router.put("/admin/settings")
 def admin_put_settings(body: AdminSettingsIn, request: Request) -> dict:
-    require_admin(request)
+    """Ubah pengaturan. Setiap perubahan dicatat di audit (nilai lama -> baru); perubahan
+    yang menyangkut uang/tujuan bayar (mis. nomor DANA/WA) juga dikabarkan ke pemilik."""
+    admin = require_admin(request)
     patch = body.model_dump(exclude_none=True)
-    return {"ok": True, "settings": admin_svc.update_settings(patch)}
+    before = admin_svc.get_all_settings()
+    after = admin_svc.update_settings(patch)
+    changes = {
+        key: {"from": before.get(key), "to": after.get(key)}
+        for key in patch
+        if before.get(key) != after.get(key)
+    }
+    if changes:
+        admin_svc.record_audit(admin, "settings.update", None, {"changes": changes})
+        sensitive = [k for k in changes if k in _SENSITIVE_SETTINGS]
+        if sensitive:
+            lines = [
+                "⚠️ ICALORA-LABS: pengaturan sensitif diubah",
+                f"Oleh: {admin.get('email') or admin.get('id')}",
+            ]
+            for key in sensitive:
+                lines.append(f"- {key}: {changes[key]['from']} -> {changes[key]['to']}")
+            lines.append("Bila bukan Anda, segera periksa panel admin dan ganti sandi admin.")
+            notify.notify_owner("\n".join(lines))
+    return {"ok": True, "settings": after}

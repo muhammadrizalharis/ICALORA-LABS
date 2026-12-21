@@ -1,0 +1,2 @@
+# Pip untuk image backend (pip bawaan image dinaikkan ke versi yang sudah ditambal).
+pip>=26.2
