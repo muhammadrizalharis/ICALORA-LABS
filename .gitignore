@@ -63,3 +63,14 @@ docs/*.pdf
 # Log runtime (jangan commit)
 backend/.logs/
 *.log
+
+# Berkas cadangan, dump, & editor pribadi
+*.bak
+*.orig
+*~
+*.dump
+*.sql.gz
+*.sql.zst
+*.age
+.vscode/
+.ipynb_checkpoints/

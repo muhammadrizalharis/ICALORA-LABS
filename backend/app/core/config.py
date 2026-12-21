@@ -250,8 +250,8 @@ class Settings(BaseSettings):
     # akun Anda di dashboard penyedia.
     online_websearch_monthly_cap: int = Field(default=900)
 
-    # --- Layanan AI lokal (local-ai stack di host yang sama) ---
-    # Semua gratis, berjalan di VM ini (lihat ~/local-ai/INTEGRASI-API.md). Dipakai
+    # --- Layanan AI lokal (self-hosted, opsional) ---
+    # Semua gratis dan self-hosted. Dipakai
     # untuk menaikkan akurasi: SearXNG = mesin cari web gratis (termasuk Google
     # Scholar via categories=science), Crawl4AI = pengambil teks artikel bersih
     # dari URL hasil cari, Tika = ekstraktor PDF/DOCX tangguh (fallback). Semua

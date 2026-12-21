@@ -3,22 +3,13 @@
 # Jalankan dari folder ini:
 #   docker compose -f docker-compose.app.yml up -d --build
 #
-# Catatan penting:
-# - Memakai network_mode: host agar semua referensi 127.0.0.1 di backend/.env
-#   (Postgres remote via IP-nya, Redis, SeaweedFS/S3, Ollama) tetap bekerja
-#   tanpa mengubah konfigurasi apa pun.
-# - Port 58010 (backend) & 58030 (frontend) bind langsung ke host. Karena itu,
-#   HENTIKAN dulu service systemd lama agar port tidak bentrok:
-#     systemctl --user stop icalora-backend icalora-bot icalora-frontend
-# - Rahasia dibaca dari backend/.env (TIDAK di-commit; lihat .gitignore). Kredensial SMTP
-#   (akun pengirim KHUSUS, bukan kotak surat pribadi/admin) hanya diterima backend; container
-#   bot menerima nilai kosong untuk semua rahasia yang tidak dipakainya.
-# - Log keamanan (docs/15-log-keamanan.md): backend & frontend (UID 10001) menulis berkas
-#   harian ke ${HOME}/logs/keamanan/icalora (buat dulu: pemilik 10001, grup pemilik, 2750).
-#   proxy.env (opsional, tidak di-commit, mode 600) berisi ICALORA_PROXY_SECRET bersama
-#   backend<->frontend: backend hanya memercayai IP klien yang diteruskan frontend.
-#   origin-auth.env (opsional, tidak di-commit, mode 600; HANYA frontend) berisi
-#   ORIGIN_AUTH_SECRET = nilai header X-Origin-Auth dari Transform Rule Cloudflare.
+# Catatan:
+# - network_mode: host — backend menjangkau Postgres, Redis, S3, dan Ollama lewat alamat
+#   di backend/.env tanpa konfigurasi tambahan.
+# - Rahasia dibaca dari backend/.env (TIDAK di-commit). Container bot menerima nilai kosong
+#   untuk semua rahasia yang tidak dipakainya.
+# - proxy.env (ICALORA_PROXY_SECRET) dan origin-auth.env (ORIGIN_AUTH_SECRET, hanya frontend)
+#   bersifat opsional, mode 600, tidak di-commit. Lihat README.md di folder ini.
 
 name: icalora-app
 
@@ -40,10 +31,7 @@ services:
     volumes:
       - ${HOME}/logs/keamanan/icalora:/var/log/keamanan
     command: ["uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "58010"]
-    # CORE (api.core.ac.uk) di balik Cloudflare: dari VM ini IP default
-    # (172.67.x) & IPv6 di-RESET, sedangkan edge 104.26.x andal (10/10 uji).
-    # Pin ke edge yang hidup agar sumber teks-penuh OA CORE bisa dipakai.
-    # Gagal-aman: bila IP ini mati, _q_core cuma mengembalikan daftar kosong.
+    # Pin edge api.core.ac.uk yang andal; gagal-aman (daftar kosong bila mati).
     extra_hosts:
       - "api.core.ac.uk:104.26.0.0"
     security_opt:
@@ -92,8 +80,7 @@ services:
       SEMANTIC_SCHOLAR_API_KEY: ""
       NCBI_API_KEY: ""
     command: ["python", "-m", "app.bot.telegram_bot"]
-    # SENGAJA tanpa docker.sock (audit keamanan): akses Docker = root server bila bot dibobol.
-    # /services memakai HTTP; /restart & /logs dimatikan (dilakukan admin di server).
+    # Sengaja tanpa docker.sock.
     depends_on:
       backend:
         condition: service_healthy
@@ -102,12 +89,11 @@ services:
     mem_limit: 1g
 
   # Skor Binoculars (zero-shot, pelengkap model embedding AI Detector).
-  # Model Qwen2.5-1.5B (observer + instruct) dibaca dari ~/icalora-models
+  # Model Qwen2.5-1.5B (observer + instruct) dibaca dari folder model host
   # (read-only, offline). Model hanya dimuat saat ada deteksi dan dilepas dari
-  # VRAM setelah BINOC_IDLE_SECONDS tanpa permintaan; VRAM dibatasi < 10 GB.
+  # VRAM setelah BINOC_IDLE_SECONDS tanpa permintaan.
   binoculars:
-    # Tag tetap dari ch-compute (torch 2.5.1 + transformers) agar pembaruan image
-    # ComputeHub tidak mengubah layanan ini; layer dibagi, tanpa disk tambahan.
+    # Image dasar lokal dengan tag tetap (torch 2.5.1 + transformers).
     image: icalora-binoculars:base
     container_name: icalora-binoculars
     restart: unless-stopped
