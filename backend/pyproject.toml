@@ -22,7 +22,7 @@ dependencies = [
     "faster-whisper>=1.0",
     # Transitif lewat faster-whisper: PyAV 19 menghapus argumen av.open(metadata_errors=...)
     # yang dipakai faster-whisper 1.2.1 (decode audio gagal). Tetap di seri 17 seperti produksi.
-    "av>=11,<18",
+    "av>=11,<20",
     "weasyprint>=70",
     # <2: PyMuPDF 2.x (khusus Python >= 3.11) adalah versi mayor dan menarik paket baru
     # (pymupdf-layout, pymupdf4llm) tanpa metadata lisensi; perlu ditinjau terpisah.
