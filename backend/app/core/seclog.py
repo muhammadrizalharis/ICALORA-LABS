@@ -10,7 +10,13 @@ Kepercayaan IP klien (dipakai juga oleh pagar login & rate limit lewat ``client_
 - ``ICALORA_PROXY_SECRET`` terisi: IP/port klien, request-id, did, fp, ref & lokasi dari header
   ``x-icalora-*`` hanya diterima bila soket berasal dari loopback DAN header
   ``x-icalora-proxy-auth`` cocok (proxy frontend). Permintaan lain dicatat dengan alamat soketnya.
+  Permintaan langsung (tanpa rahasia proxy yang cocok) yang membawa header IP klien
+  (CF-Connecting-IP, X-Forwarded-For, True-Client-IP, X-Real-IP, x-icalora-client-ip) dicatat
+  ``SPOOF_ATTEMPT`` (risk HIGH, maks. 1 baris per peer per 10 detik) dan tetap dilayani.
 - Kosong: perilaku lama (``CF-Connecting-IP`` dipercaya).
+
+Kunci asal Cloudflare (``ORIGIN_AUTH_SECRET``/``X-Origin-Auth``) dicek di lapis terdepan
+(``frontend/server.mjs``); backend hanya menerima IP yang sudah lolos cek lewat proxy frontend.
 
 Tidak pernah dicatat: query string, badan permintaan/respons, kata sandi, OTP, token, cookie
 (kecuali nilai did), header Authorization, isi berkas, isi chat. Mencatat tidak pernah
@@ -350,6 +356,58 @@ def _port(value: object) -> int | None:
 def _proxy_secret() -> str:
     secret = (get_settings().icalora_proxy_secret or "").strip()
     return secret if len(secret) >= MIN_PROXY_SECRET_LEN else ""
+
+
+# Header IP klien yang menandai pemalsuan bila datang tanpa rahasia proxy yang cocok.
+_SPOOF_HEADERS = (
+    "cf-connecting-ip",
+    "true-client-ip",
+    "x-forwarded-for",
+    "x-real-ip",
+    "x-icalora-client-ip",
+)
+SPOOF_WINDOW_SECONDS = 10.0
+_SPOOF_MAX_PEERS = 10_000
+_SPOOF_LOCK = threading.Lock()
+_SPOOF_SEEN: dict[str, float] = {}
+
+
+def _allow_spoof_line(peer: str, now_m: float | None = None) -> bool:
+    """Pembatas SPOOF_ATTEMPT: paling banyak satu baris per peer per SPOOF_WINDOW_SECONDS."""
+    now_m = time.monotonic() if now_m is None else now_m
+    with _SPOOF_LOCK:
+        last = _SPOOF_SEEN.get(peer)
+        if last is not None and now_m - last < SPOOF_WINDOW_SECONDS:
+            return False
+        if len(_SPOOF_SEEN) >= _SPOOF_MAX_PEERS:
+            for key, seen in list(_SPOOF_SEEN.items()):
+                if now_m - seen >= SPOOF_WINDOW_SECONDS:
+                    del _SPOOF_SEEN[key]
+            if len(_SPOOF_SEEN) >= _SPOOF_MAX_PEERS:
+                _SPOOF_SEEN.clear()
+        _SPOOF_SEEN[peer] = now_m
+        return True
+
+
+def reset_spoof_limiter() -> None:
+    with _SPOOF_LOCK:
+        _SPOOF_SEEN.clear()
+
+
+def spoof_attempt(headers: Mapping[str, str], peer_ip: str | None) -> dict | None:
+    """Kolom SPOOF_ATTEMPT bila header IP klien dikirim tanpa rahasia proxy yang cocok."""
+    if not _proxy_secret() or from_trusted_proxy(headers, peer_ip):
+        return None
+    claimed = [name for name in _SPOOF_HEADERS if (headers.get(name) or "").strip()]
+    if not claimed:
+        return None
+    if not (headers.get("x-icalora-proxy-auth") or "").strip():
+        reason = "proxy_auth_missing"
+    elif not _is_loopback(peer_ip):
+        reason = "proxy_peer_untrusted"
+    else:
+        reason = "proxy_auth_invalid"
+    return {"risk": "HIGH", "reason": reason, "detail": "header: " + ", ".join(claimed)}
 
 
 def from_trusted_proxy(headers: Mapping[str, str], peer_ip: str | None) -> bool:
@@ -761,7 +819,7 @@ def _start(scope: Scope) -> _Ctx | None:
         state["request_id"] = rid
         state["client_ip"] = info["ip"]
         content_type = (headers.get("content-type") or "").lower()
-        return _Ctx(
+        ctx = _Ctx(
             t0=time.perf_counter(),
             ts=iso(now()),
             method=method,
@@ -770,6 +828,12 @@ def _start(scope: Scope) -> _Ctx | None:
             upload=method == "POST" and content_type.startswith("multipart/form-data"),
             internal_token=headers.get("x-internal-token") or "",
         )
+        if not proxied:
+            client = scope.get("client")
+            spoof = spoof_attempt(headers, norm_ip(client[0]) if client else None)
+            if spoof and _allow_spoof_line(info["ip"]):
+                ctx.extra.append(("SPOOF_ATTEMPT", spoof, ctx.ts))
+        return ctx
     except Exception as exc:  # noqa: BLE001
         _warn(f"gagal menyiapkan konteks ({type(exc).__name__})")
         return None

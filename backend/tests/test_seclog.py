@@ -30,6 +30,7 @@ LOCAL = ("127.0.0.1", 41000)
 @pytest.fixture
 def logdir(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "security_log_dir", str(tmp_path))
+    seclog.reset_spoof_limiter()
     return tmp_path
 
 
@@ -150,11 +151,56 @@ def test_spoofed_forwarding_headers_from_untrusted_peer_are_ignored(
     else:
         headers["x-icalora-proxy-auth"] = auth
     r = TestClient(app, client=client).get("/", headers=headers)
-    (line,) = _lines(logdir)
+    line, spoof = _lines(logdir)
     assert line["ip"] == client[0] and line["port"] == client[1]
     assert line["rid"] != "0123456789abcdef" and r.headers["x-request-id"] == line["rid"]
     assert "did" not in line and line["fp"] != "fedcba9876543210" and "country" not in line
     assert line["path"] == "/"
+    # Akses langsung ke backend dengan header IP palsu: SPOOF_ATTEMPT dengan IP peer asli.
+    assert spoof["event"] == "SPOOF_ATTEMPT" and spoof["risk"] == "HIGH"
+    assert spoof["ip"] == client[0] and spoof["rid"] == line["rid"]
+    assert spoof["reason"] == (
+        "proxy_auth_missing"
+        if auth is None
+        else ("proxy_auth_invalid" if client == LOCAL else "proxy_peer_untrusted")
+    )
+    assert spoof["detail"] == "header: cf-connecting-ip, x-icalora-client-ip"
+    assert "192.0.2.77" not in _raw(logdir) and SECRET not in _raw(logdir)
+
+
+def test_spoof_attempt_rate_limited_and_not_logged_without_claims(logdir, monkeypatch):
+    monkeypatch.setattr(settings, "icalora_proxy_secret", SECRET)
+    c = TestClient(app, client=LOCAL)
+    fake = {"cf-connecting-ip": "203.0.113.77"}
+    c.get("/", headers=fake)
+    c.get("/", headers=fake)
+    c.get("/", headers={"user-agent": "lokal"})
+    c.get("/", headers=_proxy_headers(**fake))
+    events = [line["event"] for line in _lines(logdir)]
+    assert events.count("SPOOF_ATTEMPT") == 1
+    assert "203.0.113.77" not in _raw(logdir)
+    # Tanpa rahasia proxy: perilaku lama, tanpa SPOOF_ATTEMPT.
+    monkeypatch.setattr(settings, "icalora_proxy_secret", "")
+    seclog.reset_spoof_limiter()
+    c.get("/", headers=fake)
+    assert [line["event"] for line in _lines(logdir)].count("SPOOF_ATTEMPT") == 1
+
+
+def test_login_guard_ignores_spoofed_ip_on_direct_backend_access(logdir, monkeypatch):
+    make_fake_db(monkeypatch)
+    monkeypatch.setattr(settings, "icalora_proxy_secret", SECRET)
+    seen: list[str] = []
+    real = guard.client_ip
+    monkeypatch.setattr(guard, "client_ip", lambda request: seen.append(real(request)) or seen[-1])
+    TestClient(app, client=LOCAL).post(
+        "/auth/login",
+        json={"email": "tidak-ada@uji.id", "password": "SandiSalah-123"},
+        headers={"cf-connecting-ip": "203.0.113.77"},
+    )
+    assert seen and set(seen) == {"127.0.0.1"}
+    lines = _lines(logdir)
+    assert {line["ip"] for line in lines} == {"127.0.0.1"}
+    assert "SPOOF_ATTEMPT" in [line["event"] for line in lines]
 
 
 def test_login_guard_uses_same_trust_rules(monkeypatch):

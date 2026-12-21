@@ -17,6 +17,8 @@
 #   harian ke ${HOME}/logs/keamanan/icalora (buat dulu: pemilik 10001, grup pemilik, 2750).
 #   proxy.env (opsional, tidak di-commit, mode 600) berisi ICALORA_PROXY_SECRET bersama
 #   backend<->frontend: backend hanya memercayai IP klien yang diteruskan frontend.
+#   origin-auth.env (opsional, tidak di-commit, mode 600; HANYA frontend) berisi
+#   ORIGIN_AUTH_SECRET = nilai header X-Origin-Auth dari Transform Rule Cloudflare.
 
 name: icalora-app
 
@@ -151,6 +153,8 @@ services:
     network_mode: host
     env_file:
       - path: ./proxy.env
+        required: false
+      - path: ./origin-auth.env
         required: false
     environment:
       NODE_ENV: production

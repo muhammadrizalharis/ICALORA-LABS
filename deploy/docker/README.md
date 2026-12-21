@@ -14,6 +14,8 @@ dijalankan dalam container, jadi maintenance cukup satu perintah.
   (pemilik UID 10001, grup pemilik server, mode 2750) dan `deploy/docker/proxy.env`
   (`ICALORA_PROXY_SECRET`, mode 600; contoh: `proxy.env.example`). Tanpa folder itu Docker
   membuatnya milik root dan log keamanan tidak tertulis (aplikasi tetap jalan).
+- Kunci asal Cloudflare (opsional): `deploy/docker/origin-auth.env` (`ORIGIN_AUTH_SECRET`, mode
+  600; contoh: `origin-auth.env.example`), hanya untuk container frontend.
 
 ## Menjalankan
 

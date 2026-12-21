@@ -6,8 +6,11 @@ import path from "node:path";
 import { after, before, describe, test } from "node:test";
 
 import {
+  checkOriginAuth,
   classify,
   cleanRef,
+  createSpoofLimiter,
+  originAuthConfig,
   contextFromHeaders,
   fingerprint,
   isScanner,
@@ -259,5 +262,156 @@ describe("server HTTP terbungkus (loopback)", () => {
     const nav = lines()[before];
     assert.equal(nav.event, "PAGE_ACCESS");
     assert.equal(nav.detail, "navigasi");
+  });
+});
+
+// ------------------------------------------------------------------ kunci asal Cloudflare
+
+const ORIGIN_SECRET = "uji-kunci-asal-0123456789abcdef-RAHASIA";
+
+test("konfigurasi & cek kunci asal (constant-time, panjang aman)", () => {
+  assert.deepEqual(originAuthConfig({}), { secret: "", header: "x-origin-auth" });
+  assert.deepEqual(originAuthConfig({ ORIGIN_AUTH_SECRET: " s ", ORIGIN_AUTH_HEADER: "X-Kunci" }), {
+    secret: "s",
+    header: "x-kunci",
+  });
+  const cfg = { secret: ORIGIN_SECRET, header: "x-origin-auth" };
+  assert.equal(checkOriginAuth({ "x-origin-auth": ORIGIN_SECRET }, { secret: "", header: "x" }), "off");
+  assert.equal(checkOriginAuth({ "x-origin-auth": ORIGIN_SECRET }, cfg), "ok");
+  assert.equal(checkOriginAuth({}, cfg), "missing");
+  assert.equal(checkOriginAuth({ "x-origin-auth": "  " }, cfg), "missing");
+  assert.equal(checkOriginAuth({ "x-origin-auth": "x" }, cfg), "invalid");
+  assert.equal(checkOriginAuth({ "x-origin-auth": ORIGIN_SECRET + "x" }, cfg), "invalid");
+  // (a) tanpa kunci asal: perilaku lama (header Cloudflare dari loopback dipercaya).
+  assert.equal(resolveClient({ "cf-connecting-ip": "198.51.100.7" }, "127.0.0.1", 1).ip, "198.51.100.7");
+  assert.equal(
+    resolveClient({ "cf-connecting-ip": "198.51.100.7" }, "127.0.0.1", 1, false).ip,
+    "127.0.0.1",
+  );
+});
+
+test("pembatas SPOOF_ATTEMPT: 1 baris per peer per jendela", () => {
+  const allow = createSpoofLimiter(10_000);
+  assert.equal(allow("127.0.0.1", 1_000), true);
+  assert.equal(allow("127.0.0.1", 5_000), false);
+  assert.equal(allow("::1", 5_000), true);
+  assert.equal(allow("127.0.0.1", 11_000), true);
+});
+
+describe("server HTTP terbungkus dengan kunci asal aktif", () => {
+  let server;
+  let base;
+  const seen = [];
+
+  before(async () => {
+    const handle = (req, res) => {
+      seen.push({ headers: { ...req.headers }, raw: [...req.rawHeaders] });
+      res.statusCode = req.url.split("?")[0] === "/" ? 200 : 404;
+      res.setHeader("content-type", "text/html");
+      res.end("<html></html>");
+    };
+    const originAuth = { secret: ORIGIN_SECRET, header: "x-origin-auth" };
+    server = createServer(
+      wrapHandler(handle, { dir, secureCookie: true, originAuth, spoofWindowMs: 250 }),
+    );
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    base = { host: "127.0.0.1", port: server.address().port };
+  });
+  after(() => server.close());
+
+  function get(urlPath, headers = {}) {
+    return new Promise((resolve, reject) => {
+      const req = httpRequest({ ...base, path: urlPath, headers }, (res) => {
+        res.resume();
+        res.on("end", () => resolve(res));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+  }
+
+  function byRid(rid) {
+    return lines().filter((l) => l.rid === rid);
+  }
+
+  const cfHeaders = {
+    "cf-connecting-ip": "203.0.113.77",
+    "x-client-port": "50123",
+    "cf-ipcountry": "ID",
+    "cf-ray": "abc-SIN",
+    "user-agent": "UjiUA/1.0",
+  };
+
+  test("(b) kunci asal benar: IP Cloudflare dipakai, header kunci tidak diteruskan", async () => {
+    const res = await get("/", { ...cfHeaders, "x-origin-auth": ORIGIN_SECRET });
+    await settle();
+    const found = byRid(res.headers["x-request-id"]);
+    assert.equal(found.length, 1);
+    const [line] = found;
+    assert.equal(line.event, "PAGE_ACCESS");
+    assert.equal(line.ip, "203.0.113.77");
+    assert.equal(line.via, "cloudflare");
+    assert.equal(line.port, 50123);
+    assert.equal(line.country, "ID");
+    const { headers, raw } = seen.at(-1);
+    assert.equal(headers["x-origin-auth"], undefined);
+    assert.ok(!raw.some((v) => String(v).toLowerCase() === "x-origin-auth"));
+    assert.equal(headers["x-icalora-client-ip"], "203.0.113.77");
+    assert.equal(headers["cf-connecting-ip"], "203.0.113.77");
+  });
+
+  for (const [label, auth, reason] of [
+    ["tidak ada", undefined, "origin_auth_missing"],
+    ["salah", "kunci-palsu-0123456789abcdef", "origin_auth_invalid"],
+  ]) {
+    test(`(c)(e) kunci asal ${label} + CF-Connecting-IP palsu: IP peer + SPOOF_ATTEMPT`, async () => {
+      const headers = { ...cfHeaders, "x-forwarded-for": "203.0.113.78" };
+      if (auth) headers["x-origin-auth"] = auth;
+      await new Promise((r) => setTimeout(r, 300)); // lewati jendela pembatas uji sebelumnya
+      const res = await get("/", headers);
+      await settle();
+      const found = byRid(res.headers["x-request-id"]);
+      const main = found.find((l) => l.event === "PAGE_ACCESS");
+      const spoof = found.find((l) => l.event === "SPOOF_ATTEMPT");
+      assert.equal(res.statusCode, 200);
+      assert.equal(main.ip, "127.0.0.1");
+      assert.equal(main.via, "local");
+      assert.ok(!("country" in main));
+      assert.equal(spoof.ip, "127.0.0.1");
+      assert.equal(spoof.risk, "HIGH");
+      assert.equal(spoof.reason, reason);
+      assert.equal(spoof.detail, "header: cf-connecting-ip, x-forwarded-for");
+      // Hilir (Next, proxy ke backend, pagar login backend) hanya melihat IP peer.
+      const seenHeaders = seen.at(-1).headers;
+      assert.equal(seenHeaders["x-icalora-client-ip"], "127.0.0.1");
+      assert.equal(seenHeaders["x-icalora-via"], "local");
+      const dropped = ["cf-connecting-ip", "x-forwarded-for", "x-client-port", "cf-ipcountry", "cf-ray"];
+      for (const name of [...dropped, "x-origin-auth"]) {
+        assert.equal(seenHeaders[name], undefined, name);
+      }
+      assert.ok(!JSON.stringify(found).includes("203.0.113.77"));
+      // Dibatasi: permintaan kedua dalam jendela (produksi 10 detik) tanpa SPOOF_ATTEMPT baru.
+      const res2 = await get("/", headers);
+      await settle();
+      assert.ok(!byRid(res2.headers["x-request-id"]).some((l) => l.event === "SPOOF_ATTEMPT"));
+    });
+  }
+
+  test("tanpa header IP klien (akses lokal/LAN/healthcheck): tanpa SPOOF_ATTEMPT", async () => {
+    const res = await get("/", { "user-agent": "UjiUA/1.0" });
+    await settle();
+    const found = byRid(res.headers["x-request-id"]);
+    assert.deepEqual(found.map((l) => l.event), ["PAGE_ACCESS"]);
+    assert.equal(found[0].ip, "127.0.0.1");
+  });
+
+  test("(d) nilai kunci asal tidak pernah muncul di log", async () => {
+    await get("/.env", { "x-origin-auth": ORIGIN_SECRET });
+    await get("/", { "x-origin-auth": ORIGIN_SECRET + "-salah", "cf-connecting-ip": "198.51.100.1" });
+    await settle();
+    const raw = rawLog();
+    assert.ok(!raw.includes(ORIGIN_SECRET));
+    assert.ok(!raw.includes("RAHASIA"));
+    assert.ok(!raw.includes("kunci-palsu"));
   });
 });

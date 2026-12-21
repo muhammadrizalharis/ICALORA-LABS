@@ -3,6 +3,9 @@
 // X-Request-ID, dan mencatat akses halaman/404/pemindai ke berkas JSON Lines harian.
 //
 //   PORT (58030) · HOSTNAME (127.0.0.1) · SECURITY_LOG_DIR (/var/log/keamanan; kosong = mati)
+//   ORIGIN_AUTH_SECRET (kosong = perilaku lama) · ORIGIN_AUTH_HEADER (X-Origin-Auth): kunci asal
+//   dari Transform Rule Cloudflare; hanya bila cocok, header CF-Connecting-IP dkk. dipercaya
+//   (lapis terdepan; backend tetap memakai ICALORA_PROXY_SECRET). Lihat docs/15-log-keamanan.md.
 import { createServer } from "node:http";
 import next from "next";
 import { wrapHandler } from "./server/log-keamanan.mjs";

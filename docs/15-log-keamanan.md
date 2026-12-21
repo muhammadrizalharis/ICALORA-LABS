@@ -43,9 +43,52 @@ endpoint polling `GET /tools/job/{id}` & `GET /tools/jobs/active` (dipanggil tia
   menembak port backend langsung) dicatat dengan alamat soketnya. Pagar login & rate limit memakai
   IP yang sama.
 - `ICALORA_PROXY_SECRET` kosong = perilaku lama (backend memercayai `CF-Connecting-IP`).
+  Bila terisi, permintaan langsung ke backend yang membawa header IP klien (`CF-Connecting-IP`,
+  `X-Forwarded-For`, `True-Client-IP`, `X-Real-IP`, `x-icalora-client-ip`) tanpa rahasia proxy yang
+  cocok dicatat `SPOOF_ATTEMPT` (risk HIGH, reason `proxy_auth_missing` / `proxy_auth_invalid` /
+  `proxy_peer_untrusted`, IP = peer asli; maks. 1 baris per peer per 10 detik) dan tetap dilayani.
 - Port sumber klien internet butuh Transform Rule Cloudflare yang menambah header
   `X-Client-Port` dari `cf.edge.client_port`; tanpa itu kolom `port` tidak ada untuk trafik
   Cloudflare.
+
+## Kunci asal Cloudflare (`X-Origin-Auth`)
+
+Port frontend di server bersama bisa dijangkau akun Linux lain lewat loopback. Tanpa kunci asal,
+siapa pun di server bisa mengirim `CF-Connecting-IP` palsu dan IP itu masuk ke log keamanan,
+pagar login, dan rate limit. Kunci asal memastikan header klien Cloudflare hanya dipercaya bila
+permintaan benar-benar lewat Cloudflare.
+
+- Env frontend (lapis terdepan, `frontend/server.mjs`):
+  - `ORIGIN_AUTH_SECRET` — rahasia bersama dengan Transform Rule Cloudflare. Kosong = perilaku
+    lama (kompatibel mundur).
+  - `ORIGIN_AUTH_HEADER` — nama header (bawaan `X-Origin-Auth`).
+- Docker: isi `deploy/docker/origin-auth.env` (mode 600, tidak di-commit; contoh
+  `origin-auth.env.example`). Hanya container frontend yang membacanya; backend tetap memakai
+  `ICALORA_PROXY_SECRET` dan hanya menerima IP yang sudah lolos cek di frontend.
+- Cloudflare: **Rules → Transform Rules → Modify Request Header** untuk host aplikasi:
+  *Set static* `X-Origin-Auth` = nilai rahasia (menimpa header kiriman klien).
+- Aturan: header klien Cloudflare (`CF-Connecting-IP`, `X-Client-Port`, `CF-IPCountry`,
+  `CF-IPCity`, …) dipercaya hanya bila soket dari loopback **dan** kunci asal cocok (perbandingan
+  constant-time atas SHA-256). Bila tidak cocok/tidak ada: IP = alamat soket, `via` = `local`/`lan`,
+  header `CF-*`, `X-Forwarded-For`, `True-Client-IP`, `X-Real-IP`, `X-Client-Port` dibuang sebelum
+  diteruskan ke Next/backend (log, pagar login, rate limit memakai IP soket). Bila permintaan
+  membawa header IP klien, dicatat `SPOOF_ATTEMPT` (risk HIGH, reason `origin_auth_missing` /
+  `origin_auth_invalid`; maks. 1 baris per peer per 10 detik). Permintaan tetap dilayani (akses
+  lokal/LAN sah tidak diblokir).
+- Header kunci asal selalu dibuang setelah dicek: tidak diteruskan ke Next/backend, tidak masuk
+  log maupun `fp`.
+
+Cara uji setelah deploy:
+
+```bash
+# Lewat Cloudflare: baris log via=cloudflare dengan IP publik klien.
+curl -s -o /dev/null https://<host-aplikasi>/
+# Dari server dengan header palsu: ip = 127.0.0.1 (bukan 203.0.113.77) + SPOOF_ATTEMPT.
+curl -s -o /dev/null -H 'CF-Connecting-IP: 203.0.113.77' http://127.0.0.1:58030/
+tail -n 5 "$HOME/logs/keamanan/icalora/icalora-$(date +%F).jsonl"
+# Rahasia tidak boleh muncul di log (harus 0; nilai tidak dicetak).
+grep -c -F -f <berkas-rahasia> "$HOME/logs/keamanan/icalora/icalora-$(date +%F).jsonl"
+```
 
 ## Pengenal perangkat
 
@@ -74,6 +117,7 @@ dicatat bila berbentuk email aman (`^[A-Za-z0-9._%+@-]{1,64}$` dan mengandung `@
 sudo install -d -m 2750 -o 10001 -g <gid-pemilik> "$HOME/logs/keamanan/icalora"
 # 2. Rahasia bersama proxy (sekali; jangan di-commit)
 cd deploy/docker && umask 077 && printf 'ICALORA_PROXY_SECRET=%s\n' "$(openssl rand -hex 32)" > proxy.env
+# 2b. Kunci asal Cloudflare (opsional; nilai = Transform Rule X-Origin-Auth) -> origin-auth.env
 # 3. Build lalu recreate backend + frontend saja
 docker compose -f docker-compose.app.yml build backend frontend
 docker compose -f docker-compose.app.yml up -d --no-deps backend frontend
@@ -89,4 +133,7 @@ Container frontend kini berjalan sebagai UID 10001 (sebelumnya 10002) dan dijala
 - Backend: `pytest tests/test_seclog.py` (bentuk JSON, kunci wajib, tanpa query/rahasia, aturan
   kepercayaan proxy, cookie did/fp/fpjs, X-Request-ID, event login/2FA/CSRF/pemindai/admin).
 - Frontend: `npm run test:unit` (node:test; header palsu dari peer tak tepercaya diabaikan, atribut
-  cookie did, fp lintas bahasa, X-Request-ID, aset statis/prefetch/proxy tidak dobel).
+  cookie did, fp lintas bahasa, X-Request-ID, aset statis/prefetch/proxy tidak dobel, kunci asal:
+  benar → IP Cloudflare, salah/tidak ada → IP peer + `SPOOF_ATTEMPT`, rahasia tidak pernah di log).
+- Backend: `SPOOF_ATTEMPT` untuk akses langsung dengan header IP palsu, pembatasnya, dan pagar
+  login yang memakai IP peer.

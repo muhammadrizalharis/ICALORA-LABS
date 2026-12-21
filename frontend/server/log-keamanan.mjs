@@ -6,15 +6,18 @@
 // mode 0640) — berkas yang sama dengan backend FastAPI.
 //
 // Kepercayaan: IP/port/lokasi dari header (CF-Connecting-IP, X-Client-Port, CF-IPCountry,
-// CF-IPCity) hanya dipakai bila soket berasal dari loopback (cloudflared lokal). Header
-// x-icalora-* & X-Request-ID dari klien selalu dibuang lalu diisi ulang oleh server ini
-// sebelum diteruskan ke Next/backend.
+// CF-IPCity) hanya dipakai bila soket berasal dari loopback (cloudflared lokal) DAN — bila
+// ORIGIN_AUTH_SECRET diisi — header kunci asal Cloudflare (ORIGIN_AUTH_HEADER, bawaan
+// X-Origin-Auth) cocok. Tanpa kunci asal yang cocok, header klien Cloudflare dibuang dan
+// permintaan yang membawa header IP klien dicatat SPOOF_ATTEMPT (dibatasi per peer). Header
+// kunci asal selalu dibuang sebelum diteruskan ke Next/backend. Header x-icalora-* &
+// X-Request-ID dari klien selalu dibuang lalu diisi ulang oleh server ini.
 //
 // Tidak pernah dicatat: query string, badan permintaan/respons, kata sandi, OTP, token,
 // cookie (kecuali nilai did), header Authorization. Mencatat tidak pernah menggagalkan
 // permintaan: semua galat ditelan (peringatan ke stderr paling sering 1x/10 menit).
 
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { constants as FS, promises as fsp } from "node:fs";
 import { isIP } from "node:net";
 import path from "node:path";
@@ -38,6 +41,12 @@ const FP_HEADERS = [
   "sec-ch-ua-platform",
   "sec-ch-ua-mobile",
 ];
+// Header IP klien yang memicu SPOOF_ATTEMPT bila kunci asal tidak cocok.
+const CLIENT_IP_HEADERS = ["cf-connecting-ip", "true-client-ip", "x-forwarded-for", "x-real-ip"];
+// Header klien dari Cloudflare/proxy yang dibuang bila kunci asal tidak cocok (selain cf-*).
+const UNTRUSTED_CLIENT_HEADERS = new Set([...CLIENT_IP_HEADERS, "x-client-port"]);
+const SPOOF_WINDOW_MS = 10_000;
+const SPOOF_MAX_PEERS = 10_000;
 const ORDER = [
   "ts", "app", "event", "ip", "port", "via", "peer", "method", "path", "status", "dur_ms",
   "rid", "user", "uid", "role", "tried", "attempt", "risk", "reason", "detail", "ua", "ref",
@@ -209,16 +218,71 @@ export function classify(method, p, status) {
   return method === "GET" || method === "HEAD" ? { event: "PAGE_ACCESS" } : { event: "API_CALL" };
 }
 
+// ------------------------------------------------------------------ kunci asal Cloudflare
+
+/** Konfigurasi kunci asal dari env: secret kosong = mati (perilaku lama). */
+export function originAuthConfig(env = process.env) {
+  const secret = String(env.ORIGIN_AUTH_SECRET ?? "").trim();
+  const name = String(env.ORIGIN_AUTH_HEADER ?? "").trim().toLowerCase() || "x-origin-auth";
+  return { secret, header: name };
+}
+
+function digest(value) {
+  return createHash("sha256").update(String(value), "utf8").digest();
+}
+
+/**
+ * Status kunci asal: "off" (secret kosong), "ok", "missing", atau "invalid".
+ * Perbandingan constant-time atas sha256 kedua nilai (panjang selalu sama).
+ */
+export function checkOriginAuth(headers, config) {
+  if (!config || !config.secret) return "off";
+  const sent = header(headers, config.header).trim();
+  if (!sent) return "missing";
+  return timingSafeEqual(digest(sent), digest(config.secret)) ? "ok" : "invalid";
+}
+
+/** Nama header IP klien yang ada (tidak kosong) pada permintaan. */
+export function clientIpHeadersPresent(headers) {
+  return CLIENT_IP_HEADERS.filter((name) => header(headers, name).trim() !== "");
+}
+
+/** Pembatas SPOOF_ATTEMPT: paling banyak satu baris per peer per `windowMs`. */
+export function createSpoofLimiter(windowMs = SPOOF_WINDOW_MS) {
+  const last = new Map();
+  return function allow(peer, now = Date.now()) {
+    const key = String(peer || "?");
+    const prev = last.get(key);
+    if (prev !== undefined && now - prev < windowMs) return false;
+    if (last.size >= SPOOF_MAX_PEERS) {
+      for (const [k, t] of last) if (now - t >= windowMs) last.delete(k);
+      if (last.size >= SPOOF_MAX_PEERS) last.clear();
+    }
+    last.set(key, now);
+    return true;
+  };
+}
+
+function deleteHeader(req, name) {
+  delete req.headers[name];
+  const raw = req.rawHeaders;
+  if (!Array.isArray(raw)) return;
+  for (let i = raw.length - 2; i >= 0; i -= 2) {
+    if (String(raw[i]).toLowerCase() === name) raw.splice(i, 2);
+  }
+}
+
 // ------------------------------------------------------------------ kepercayaan & konteks
 
 /**
- * Info klien dari soket + header. Header turunan proxy hanya dipercaya dari loopback.
+ * Info klien dari soket + header. Header turunan proxy hanya dipercaya dari loopback dan,
+ * bila kunci asal aktif, hanya bila `trustHeaders` (kunci asal cocok).
  * @returns {{ip: string, via: string, port?: number, peer?: string, country?: string, city?: string}}
  */
-export function resolveClient(headers, remoteAddress, remotePort) {
+export function resolveClient(headers, remoteAddress, remotePort, trustHeaders = true) {
   const peer = normIp(remoteAddress);
   const sockIp = peer || clean(remoteAddress || "?", 64) || "?";
-  if (isLoopback(peer)) {
+  if (trustHeaders && isLoopback(peer)) {
     const cf = normIp(header(headers, "cf-connecting-ip"));
     if (cf) {
       const info = { ip: cf, via: "cloudflare", peer: sockIp };
@@ -382,6 +446,8 @@ function shouldLog(method, p, status, isPrefetch) {
 export function wrapHandler(handle, options = {}) {
   const secureCookie = options.secureCookie ?? process.env.DID_COOKIE_INSECURE !== "1";
   const dir = options.dir;
+  const originAuth = options.originAuth ?? originAuthConfig();
+  const allowSpoofLine = createSpoofLimiter(options.spoofWindowMs);
   return function securityLogListener(req, res) {
     let ctx = null;
     try {
@@ -389,7 +455,31 @@ export function wrapHandler(handle, options = {}) {
       const headers = req.headers;
       const method = clean(req.method || "GET", 16).toUpperCase();
       const pathname = cleanPath(req.url);
-      const info = resolveClient(headers, req.socket?.remoteAddress, req.socket?.remotePort);
+      const auth = checkOriginAuth(headers, originAuth);
+      // Kunci asal tidak pernah diteruskan ke Next/backend/log.
+      deleteHeader(req, originAuth.header);
+      const trusted = auth === "off" || auth === "ok";
+      let spoof = null;
+      if (!trusted) {
+        const claimed = clientIpHeadersPresent(headers);
+        if (claimed.length) {
+          spoof = {
+            reason: auth === "missing" ? "origin_auth_missing" : "origin_auth_invalid",
+            detail: `header: ${claimed.join(", ")}`,
+          };
+        }
+        // Header klien Cloudflare/proxy tidak dipercaya untuk keperluan apa pun di hilir.
+        for (const name of Object.keys(headers)) {
+          if (UNTRUSTED_CLIENT_HEADERS.has(name) || name.startsWith("cf-")) deleteHeader(req, name);
+        }
+      }
+      const info = resolveClient(
+        headers,
+        req.socket?.remoteAddress,
+        req.socket?.remotePort,
+        trusted,
+      );
+      if (spoof && !allowSpoofLine(info.ip)) spoof = null;
       const rid = newRid();
       let did = readDid(header(headers, "cookie"));
       let setDid = null;
@@ -436,7 +526,9 @@ export function wrapHandler(handle, options = {}) {
           return original(name, value);
         };
       }
-      ctx = { t0, method, pathname, info, rid, did, fp, ref, ua, isPrefetch, isRsc, done: false };
+      ctx = {
+        t0, method, pathname, info, rid, did, fp, ref, ua, isPrefetch, isRsc, spoof, done: false,
+      };
     } catch (err) {
       warn(`gagal menyiapkan konteks (${err && err.name ? err.name : "galat"})`);
       ctx = null;
@@ -447,31 +539,36 @@ export function wrapHandler(handle, options = {}) {
       ctx.done = true;
       try {
         const status = finished || res.headersSent ? res.statusCode : 0;
-        if (!shouldLog(ctx.method, ctx.pathname, status, ctx.isPrefetch)) return;
-        const auto = classify(ctx.method, ctx.pathname, status);
-        const extra = auto.event === "PAGE_ACCESS" && ctx.isRsc ? { detail: "navigasi" } : {};
-        const line = buildLine({
-          ...auto,
-          ...extra,
-          ts: isoWita(ctx.t0),
-          app: APP,
-          ip: ctx.info.ip,
-          port: ctx.info.port,
-          via: ctx.info.via,
-          peer: ctx.info.peer,
-          method: ctx.method,
-          path: ctx.pathname,
-          status,
-          dur_ms: Math.max(0, Date.now() - ctx.t0),
-          rid: ctx.rid,
-          ua: ctx.ua,
-          ref: ctx.ref,
-          did: ctx.did,
-          fp: ctx.fp,
-          country: ctx.info.country,
-          city: ctx.info.city,
-        });
-        void writeLine(line, dir);
+        const events = [];
+        if (shouldLog(ctx.method, ctx.pathname, status, ctx.isPrefetch)) {
+          const auto = classify(ctx.method, ctx.pathname, status);
+          const extra = auto.event === "PAGE_ACCESS" && ctx.isRsc ? { detail: "navigasi" } : {};
+          events.push({ ...auto, ...extra });
+        }
+        if (ctx.spoof) events.push({ event: "SPOOF_ATTEMPT", risk: "HIGH", ...ctx.spoof });
+        for (const fields of events) {
+          const line = buildLine({
+            ...fields,
+            ts: isoWita(ctx.t0),
+            app: APP,
+            ip: ctx.info.ip,
+            port: ctx.info.port,
+            via: ctx.info.via,
+            peer: ctx.info.peer,
+            method: ctx.method,
+            path: ctx.pathname,
+            status,
+            dur_ms: Math.max(0, Date.now() - ctx.t0),
+            rid: ctx.rid,
+            ua: ctx.ua,
+            ref: ctx.ref,
+            did: ctx.did,
+            fp: ctx.fp,
+            country: ctx.info.country,
+            city: ctx.info.city,
+          });
+          void writeLine(line, dir);
+        }
       } catch (err) {
         warn(`gagal menyusun baris (${err && err.name ? err.name : "galat"})`);
       }
