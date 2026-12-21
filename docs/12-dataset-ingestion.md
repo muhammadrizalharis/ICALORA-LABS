@@ -84,7 +84,7 @@ python -u -m app.ingest.openalex --target 1000000 > .logs/ingest_openalex.log 2>
 
 ### Memantau
 ```bash
-curl -s http://127.0.0.1:58010/ingest/status | python3 -m json.tool
+curl -s http://127.0.0.1:<PORT_BACKEND>/ingest/status | python3 -m json.tool
 # atau pantau file .logs/ingest_openalex.log
 ```
 
@@ -106,6 +106,5 @@ lanjut otomatis saat dijalankan lagi.
 ## E. Tahap-2 — Embedding di GPU (menyusul)
 
 Dokumen tanpa embedding (`has_embedding=false`) diproses batch memakai **GPU**
-(bge-m3 via Ollama bersama) lalu disimpan ke `corpus_embeddings`. Dipisah dari
-Tahap-1 agar cakupan cepat terbentuk dulu dan GPU dipakai terjadwal/terbatas
-(tidak mengganggu proses pengguna lain di server).
+(bge-m3 via Ollama) lalu disimpan ke `corpus_embeddings`. Dipisah dari
+Tahap-1 agar cakupan cepat terbentuk dulu dan GPU dipakai terjadwal/terbatas.

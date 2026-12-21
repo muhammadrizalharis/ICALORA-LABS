@@ -57,6 +57,7 @@ deteksi plagiarisme & AI yang **sah, transparan, dan terpercaya**, dibangun
 - [Arsitektur Singkat](#arsitektur-singkat)
 - [Ringkasan Keputusan](#ringkasan-keputusan)
 - [Prinsip Utama](#prinsip-utama)
+- [Menjalankan Secara Lokal](#menjalankan-secara-lokal)
 - [Lisensi](#lisensi)
 
 ---
@@ -69,7 +70,7 @@ deteksi plagiarisme & AI yang **sah, transparan, dan terpercaya**, dibangun
 | **Self-contained** | Semua kode, korpus, dataset, model, dan aset dibangun khusus untuk ICALORA-LABS. |
 | **AI yang jujur** | AI detector sentence-level dengan highlight & disclaimer akurasi — tanpa klaim berlebihan. |
 | **Laporan terverifikasi** | Setiap fitur menghasilkan laporan PDF yang bisa diunduh. |
-| **Privasi & keamanan** | Semua layanan mengikat `127.0.0.1`, self-hosted, anti-malware; backup terenkripsi & role DB non-superuser — lihat [docs/08](docs/08-database-security.md) dan [docs/14](docs/14-backup-restore.md). |
+| **Privasi & keamanan** | Self-hosted, rahasia hanya lewat environment variable, dokumen pengguna tidak masuk korpus publik. |
 
 ---
 
@@ -137,6 +138,39 @@ deteksi plagiarisme & AI yang **sah, transparan, dan terpercaya**, dibangun
    tidak ada klaim berlebihan.
 4. **MVP dulu** — fitur ringan jalan cepat, fitur berat (plagiarism, detector)
    dibangun bertahap.
+
+---
+
+## Menjalankan Secara Lokal
+
+Prasyarat: Python 3.12, Node.js 22+, Docker (untuk PostgreSQL+pgvector, Redis,
+SeaweedFS), dan server Ollama. Semua nilai rahasia diisi sendiri — jangan pernah
+di-commit.
+
+```bash
+# 1. Infrastruktur data
+cd infra
+cp .env.example .env                              # isi kata sandi Anda sendiri
+cp seaweedfs/s3.json.example seaweedfs/s3.json    # samakan dengan S3_SECRET_KEY
+docker compose -f docker-compose.infra.yml up -d
+
+# 2. Backend (FastAPI)
+cd ../backend
+cp .env.example .env                              # isi <POSTGRES_PASSWORD>, <SESSION_SECRET>, dst.
+python3.12 -m venv .venv && . .venv/bin/activate
+pip install --require-hashes --no-deps -r requirements-bootstrap.txt
+pip install --require-hashes --no-deps -r requirements.txt
+uvicorn app.main:app --host 127.0.0.1 --port <PORT_BACKEND>
+
+# 3. Frontend (Next.js)
+cd ../frontend
+npm ci
+BACKEND_ORIGIN=http://127.0.0.1:<PORT_BACKEND> npm run dev
+```
+
+Untuk produksi tersedia `deploy/docker/docker-compose.app.yml` (lihat
+[deploy/docker/README.md](deploy/docker/README.md)). Uji: `cd backend && pytest`,
+`cd frontend && npm run lint && npm run test:unit`.
 
 ---
 

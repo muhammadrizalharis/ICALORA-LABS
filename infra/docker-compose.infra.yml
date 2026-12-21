@@ -11,13 +11,9 @@
 name: icalora-infra
 
 services:
-  # CATATAN MIGRASI STORAGE:
-  # Postgres (storage korpus, ~85 GB) dikelola DI LUAR compose ini: dulu di VM storage
-  # terpisah, kini dipindah oleh skrip operator ke container lokal (image
-  # pgvector/pgvector:0.8.7-pg16-bookworm, hanya 127.0.0.1:54432). App terhubung via
-  # POSTGRES_HOST/PORT di backend/.env. Service di bawah ini SENGAJA DINONAKTIFKAN — jangan
-  # diaktifkan (bentrok nama container & volume kosong). Role aplikasi non-superuser:
-  # infra/postgres/least-privilege.sql (docs/08-database-security.md §2a).
+  # CATATAN: Postgres + pgvector dapat dikelola di luar compose ini; app terhubung via
+  # POSTGRES_HOST/PORT di backend/.env. Aktifkan service di bawah bila ingin Postgres
+  # di compose ini. Role aplikasi non-superuser: infra/postgres/least-privilege.sql.
   # postgres:
   #   image: pgvector/pgvector:pg16
   #   container_name: icalora-postgres
@@ -81,7 +77,7 @@ services:
     cpus: 4.0
 
 volumes:
-  # pgdata dipindah ke VM (lihat catatan di service postgres yang dinonaktifkan).
+  # pgdata: aktifkan bersama service postgres di atas.
   # pgdata:
   #   name: icalora_pgdata
   redisdata:

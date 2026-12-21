@@ -21,8 +21,8 @@
 # Rotasi (REMOTE_RETENTION=1, bawaan): setelah unggah sukses, berkas terenkripsi lama di luar
 # KEEP terbaru dihapus permanen. Pengaman: rotasi DILEWATI (exit 3 = alarm di panel/systemd)
 # bila ukuran dump baru < MIN_SIZE_PERCENT % dump sebelumnya, atau ada nama berkas bertanggal
-# masa depan. REMOTE_RETENTION=0 bila retensi dijalankan dari mesin lain (lihat
-# docs/14-backup-restore.md). Berkas lama TANPA enkripsi tidak pernah disentuh rotasi ini.
+# masa depan. REMOTE_RETENTION=0 bila retensi dijalankan dari mesin lain.
+# Berkas lama TANPA enkripsi tidak pernah disentuh rotasi ini.
 #
 # DB: pg_dump berjalan di container image Postgres yang sama dengan server
 # (PG_IMAGE) dengan --network host, sehingga POSTGRES_HOST=127.0.0.1 (container DB lokal)
