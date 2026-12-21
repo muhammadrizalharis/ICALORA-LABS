@@ -26,7 +26,7 @@ dependencies = [
     "weasyprint>=70",
     # <2: PyMuPDF 2.x (khusus Python >= 3.11) adalah versi mayor dan menarik paket baru
     # (pymupdf-layout, pymupdf4llm) tanpa metadata lisensi; perlu ditinjau terpisah.
-    "pymupdf>=1.24,<2",
+    "pymupdf>=1.24,<3",
     # Dependensi transitif (Pillow lewat weasyprint, filelock lewat huggingface-hub):
     # batas bawah keamanan; versi perbaikannya butuh Python >= 3.11.
     "pillow>=13.0.0",
