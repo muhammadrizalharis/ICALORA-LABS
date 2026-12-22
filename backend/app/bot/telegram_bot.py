@@ -20,9 +20,12 @@ Jalankan:
 from __future__ import annotations
 
 import html
+import ipaddress
+import socket
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import httpx
@@ -280,12 +283,74 @@ _NO_DOCKER_MSG = (
 )
 
 
-def _probe(url: str) -> tuple[bool, str]:
+def _probe_once(url: str, ip: str | None = None) -> tuple[bool, str]:
+    """GET sekali; bila `ip` diisi, sambungan dipaksa ke IP itu (Host & SNI tetap host asli)."""
     try:
-        r = httpx.get(url, timeout=10, follow_redirects=False)
+        target = httpx.URL(url)
+        headers, extensions = {}, {}
+        if ip:
+            headers["Host"] = target.netloc.decode("ascii")
+            extensions["sni_hostname"] = target.host
+            target = target.copy_with(host=ip)
+        with httpx.Client(timeout=10, follow_redirects=False) as client:
+            r = client.get(target, headers=headers, extensions=extensions)
         return r.status_code < 500, f"HTTP {r.status_code}"
     except Exception as exc:  # noqa: BLE001
-        return False, str(exc)[:60]
+        msg = str(exc) or str(exc.__cause__ or "") or type(exc).__name__
+        return False, msg[:60]
+
+
+def _has_route(ip: str) -> bool:
+    """Ada rute ke IP ini? (connect UDP hanya mencari rute, tidak mengirim paket)."""
+    family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+    try:
+        with socket.socket(family, socket.SOCK_DGRAM) as s:
+            s.connect((ip, 443))
+        return True
+    except OSError:
+        return False
+
+
+def _edge_ips(host: str) -> list[str]:
+    """Semua IP host saat ini: A selalu, AAAA hanya bila server punya rute IPv6. IPv4 dulu."""
+    v4: list[str] = []
+    v6: list[str] = []
+    for family, _, _, _, sockaddr in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM):
+        ip = sockaddr[0]
+        bucket = v6 if family == socket.AF_INET6 else v4
+        if ip not in bucket:
+            bucket.append(ip)
+    if v6 and not _has_route(v6[0]):
+        v6 = []
+    return v4 + v6
+
+
+def _probe(url: str) -> tuple[bool, str]:
+    """Situs publik di balik CDN punya beberapa IP edge; jalur server ke salah satunya bisa rusak.
+    Cek lewat SETIAP IP (paralel): semua gagal = gagal; sebagian gagal = tetap OK + catatan."""
+    host = httpx.URL(url).host
+    try:
+        ipaddress.ip_address(host)
+        literal = True
+    except ValueError:
+        literal = host == "localhost"
+    if literal or not url.startswith("https://"):
+        return _probe_once(url)
+    try:
+        ips = _edge_ips(host)
+    except OSError:
+        ips = []
+    if not ips:
+        return _probe_once(url)
+    with ThreadPoolExecutor(max_workers=len(ips)) as pool:
+        results = list(pool.map(lambda ip: _probe_once(url, ip), ips))
+    good = [info for ok, info in results if ok]
+    bad = [ip for ip, (ok, _) in zip(ips, results, strict=True) if not ok]
+    if not good:
+        return False, f"semua {len(ips)} IP gagal: {results[0][1]}"[:80]
+    if bad:
+        return True, f"{good[0]} · sebagian jalur gagal (IP {', '.join(bad)} gagal)"
+    return True, good[0]
 
 
 def _services_status() -> str:
