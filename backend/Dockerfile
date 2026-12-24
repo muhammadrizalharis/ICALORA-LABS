@@ -31,7 +31,7 @@ RUN pip install --require-hashes --only-binary=:all: --no-deps -r requirements-b
 COPY app ./app
 
 # Buat folder log (dipakai beberapa modul) dan user non-root.
-RUN mkdir -p /app/.logs && useradd -m -u 10001 appuser && chown -R appuser /app
+RUN mkdir -p /app/.logs && useradd -m -u 1022 appuser && chown -R appuser /app
 USER appuser
 
 EXPOSE 58010

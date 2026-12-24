@@ -20,6 +20,7 @@ services:
       dockerfile: Dockerfile
     image: icalora-backend:latest
     container_name: icalora-backend
+    user: "1022:1022"  # akun lamarupe: tanpa sudo/docker
     restart: unless-stopped
     network_mode: host
     env_file:
@@ -54,6 +55,7 @@ services:
   bot:
     image: icalora-backend:latest
     container_name: icalora-bot
+    user: "1022:1022"  # akun lamarupe: tanpa sudo/docker
     restart: unless-stopped
     network_mode: host
     env_file:
@@ -98,7 +100,7 @@ services:
     container_name: icalora-binoculars
     restart: unless-stopped
     network_mode: host
-    user: "1015:1015"
+    user: "1022:1022"
     working_dir: /app
     command: ["python", "-u", "server.py"]
     environment:
@@ -135,6 +137,7 @@ services:
       dockerfile: Dockerfile
     image: icalora-frontend:latest
     container_name: icalora-frontend
+    user: "1022:1022"  # akun lamarupe: tanpa sudo/docker
     restart: unless-stopped
     network_mode: host
     env_file:
