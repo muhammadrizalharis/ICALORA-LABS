@@ -28,9 +28,9 @@ COPY --from=builder /app/next.config.ts ./next.config.ts
 COPY --from=builder /app/server.mjs ./server.mjs
 COPY --from=builder /app/server ./server
 
-# UID 10001 = sama dengan user backend: kedua kontainer menulis berkas log keamanan harian
+# UID 1022 = sama dengan user backend: kedua kontainer menulis berkas log keamanan harian
 # yang sama (bind-mount /var/log/keamanan, berkas 0640).
-RUN useradd -m -u 10001 webuser && chown -R webuser /app
+RUN useradd -m -u 1022 webuser && chown -R webuser /app
 USER webuser
 
 EXPOSE 58030
