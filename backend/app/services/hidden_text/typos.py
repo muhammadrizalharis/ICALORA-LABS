@@ -263,6 +263,7 @@ def _verify(pairs: dict[tuple[str, str], str], budget_end: float) -> set[tuple[s
                 [{"role": "system", "content": _VERIFY_SYSTEM},
                  {"role": "user", "content": json.dumps(lines, ensure_ascii=False)}],
                 temperature=0.0, max_tokens=900,
+                timeout=min(150.0, max(20.0, budget_end - time.monotonic())),
             )
             data = _extract_json(raw)
             for item in data.get("hasil", []) if isinstance(data, dict) else []:
