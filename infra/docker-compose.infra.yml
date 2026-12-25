@@ -64,10 +64,11 @@ services:
     container_name: icalora-seaweedfs
     user: "1022:1022"  # akun lamarupe: tanpa sudo/docker
     restart: unless-stopped
-    command: ["server", "-dir=/data", "-s3", "-s3.config=/etc/seaweedfs/s3.json"]
+    # Hanya API S3 (berkunci) yang keluar dari container. Filer, master, dan volume menerima permintaan
+    # tanpa kunci, jadi dibatasi ke loopback container.
+    command: ["server", "-dir=/data", "-ip=127.0.0.1", "-ip.bind=127.0.0.1", "-s3", "-s3.ip.bind=0.0.0.0", "-s3.config=/etc/seaweedfs/s3.json"]
     ports:
       - "127.0.0.1:${S3_PORT:-8333}:8333"
-      - "127.0.0.1:${S3_FILER_PORT:-8888}:8888"
     volumes:
       - seaweeddata:/data
       - ./seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro
