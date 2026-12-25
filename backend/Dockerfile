@@ -14,7 +14,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # - data bahasa Tesseract (ind+eng) untuk OCR PDF pindaian (PyMuPDF membawa mesin OCR)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libpango-1.0-0 libpangocairo-1.0-0 libcairo2 libgdk-pixbuf-2.0-0 \
-    libffi-dev shared-mime-info fonts-dejavu-core fonts-liberation \
+    libffi-dev shared-mime-info fonts-dejavu-core fonts-liberation fonts-crosextra-carlito fonts-crosextra-caladea \
     ffmpeg curl tesseract-ocr tesseract-ocr-eng tesseract-ocr-ind \
     && rm -rf /var/lib/apt/lists/*
 

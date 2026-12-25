@@ -13,7 +13,7 @@ const SECTIONS = [
   {
     icon: "📚",
     title: "Sumber korpus",
-    body: "Korpus pembanding dibangun sepenuhnya dari dokumen akses-terbuka: OpenAlex, PubMed Central (PMC) Open Access, DOAJ, dan metadata/abstrak publisher yang berlisensi CC0 atau CC-BY. Kami tidak menggunakan konten berbayar, berlisensi tertutup, maupun hasil scraping ilegal. Karena itu seluruh proses bersifat sah secara hukum dan dapat diaudit.",
+    body: "Korpus pembanding dibangun sepenuhnya dari dokumen akses-terbuka: OpenAlex, PubMed Central (PMC) Open Access, DOAJ, dan metadata/abstrak publisher yang berlisensi CC0 atau CC-BY. Kami tidak menggunakan konten berbayar, berlisensi tertutup, maupun hasil scraping ilegal. Selain itu, teks dari berkas yang diunggah pengguna ICALORA-LABS disimpan sebagai pembanding tambahan (lihat bagian Privasi); isinya tidak pernah ditampilkan kepada pengguna lain.",
   },
   {
     icon: "🧮",
@@ -33,7 +33,7 @@ const SECTIONS = [
   {
     icon: "🔒",
     title: "Privasi & kedaulatan data",
-    body: "Platform di-host sendiri (self-hosted) di server kami. Teks yang Anda periksa diproses secara lokal untuk analisis dan tidak dijual atau dibagikan ke pihak ketiga. Kami tidak menambahkan dokumen Anda ke korpus publik tanpa izin.",
+    body: "Platform di-host sendiri (self-hosted) di server kami. Teks yang Anda periksa diproses secara lokal untuk analisis dan tidak dijual atau dibagikan ke pihak ketiga. Teks dari berkas yang Anda unggah disimpan sebagai pembanding bagi pengecekan berikutnya: hanya sebagai teks, tidak ditampilkan kepada pengguna lain (yang terlihat hanya label \"Kiriman pengguna\" dan persentase kemiripan), tidak dijual, dan dihapus bila akun Anda dihapus. Dokumen yang Anda cek ulang tidak dicocokkan dengan kiriman Anda sendiri. Berkas asli dan hasilnya dihapus otomatis setelah 3 hari. Teks yang ditempel langsung tidak disimpan ke korpus.",
   },
   {
     icon: "🛡️",

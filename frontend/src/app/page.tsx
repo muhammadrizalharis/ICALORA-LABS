@@ -24,8 +24,8 @@ const STEPS = [
 ];
 
 const WHY = [
-  { icon: "⚖️", title: "100% Legal", desc: "Hanya korpus akses-terbuka (CC0/CC-BY). Bebas masalah hak cipta." },
-  { icon: "🔒", title: "Privasi Penuh", desc: "Self-hosted. Dokumen Anda tidak pernah dijual atau dibagikan." },
+  { icon: "⚖️", title: "100% Legal", desc: "Sumber utama akses-terbuka (CC0/CC-BY), bebas masalah hak cipta." },
+  { icon: "🔒", title: "Privasi Penuh", desc: "Self-hosted. Dokumen Anda tidak pernah dijual, dibagikan, atau ditampilkan ke pengguna lain." },
   { icon: "🚀", title: "Cepat & GPU", desc: "Didukung akselerasi GPU untuk hasil nyaris seketika." },
   { icon: "💸", title: "Tanpa Biaya Mahal", desc: "Deteksi plagiarisme & AI yang sah dan terpercaya, tanpa langganan yang menguras kantong." },
 ];
