@@ -101,6 +101,12 @@ GRAMMAR_REPORT_MIME = "application/x-icalora-grammar-report"
 # MIME laporan alat transformasi (parafrase/humanize/rewrite/perbaikan): laporan
 # diff bersorotan (asli vs hasil) yang dibangun & di-cache saat job selesai.
 TRANSFORM_REPORT_MIME = "application/x-icalora-transform-report"
+# MIME berkas HASIL parafrase dokumen (format asli), terpisah dari laporan perbandingan.
+TRANSFORM_RESULT_MIME = {
+    "pdf": "application/x-icalora-transform-result-pdf",
+    "docx": "application/x-icalora-transform-result-docx",
+}
+_DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 # MIME laporan Daftar Isi Otomatis (struktur bab/sub-bab ber-jenjang).
 TOC_REPORT_MIME = "application/x-icalora-toc-report"
 # Batas waktu transkripsi (detik) agar tidak menahan worker pada berkas panjang.
@@ -751,19 +757,91 @@ def _launch_transform_text(
     return {"job_id": job_id, "status": "processing"}
 
 
+def _store_paraphrase_doc(
+    user_id: int | None, title: str, original_text: str, data: bytes, filename: str | None,
+    style: str,
+) -> tuple[dict, int | None]:
+    """Parafrase DOCX/PDF dengan format tetap; simpan hasil, laporan, lalu berkas asli."""
+    from app.services.docformat.rewrite import paraphrase_docx, paraphrase_pdf
+
+    is_pdf = (filename or "").lower().endswith(".pdf")
+    out = (paraphrase_pdf if is_pdf else paraphrase_docx)(data, style)
+    label = _TRANSFORM_META["paraphrase"][1]
+    res = {
+        "style": out.style,
+        "original_text": out.original_text,
+        "result_text": out.result_text,
+        "tool_label": label,
+        "has_original_pdf": is_pdf,
+        "source_filename": filename,
+        "paragraphs_total": out.total,
+        "paragraphs_changed": out.changed,
+        "result_formats": sorted(out.files),
+        "summary": (
+            f"{out.changed} dari {out.total} paragraf diparafrase, sisanya dipertahankan "
+            "seperti asli."
+        ),
+    }
+    hist_id = None
+    if user_id is not None:
+        hist_id = record_history(user_id, "paraphraser", title, original_text[:200], res)
+        if hist_id:
+            stem = (filename or "dokumen").rsplit(".", 1)[0]
+            for fmt, blob in out.files.items():
+                save_tool_file(
+                    user_id, hist_id, f"hasil-{stem}.{fmt}", TRANSFORM_RESULT_MIME[fmt], blob
+                )
+            try:
+                report_pdf = render_pdf(
+                    transform_report_html(
+                        out.original_text, out.result_text,
+                        {"tool_label": label, "title": title},
+                    )
+                )
+                save_tool_file(
+                    user_id, hist_id, filename, TRANSFORM_REPORT_MIME, report_pdf, None
+                )
+            except Exception:  # noqa: BLE001, S110
+                pass  # laporan dibangun on-demand di endpoint
+            # Paling akhir: panel Informasi File membaca berkas terbaru.
+            save_tool_file(
+                user_id, hist_id, filename,
+                "application/pdf" if is_pdf else _DOCX_MIME, data, None,
+            )
+    return res, hist_id
+
+
+async def _job_run_paraphrase_doc(
+    job_id: str, user_id: int | None, title: str, text: str, data: bytes,
+    filename: str | None, style: str,
+) -> None:
+    try:
+        _, hist_id = await run_in_threadpool(
+            _store_paraphrase_doc, user_id, title, text, data, filename, style
+        )
+        complete_job(job_id, hist_id)
+    except Exception as exc:  # noqa: BLE001
+        fail_job(job_id, _job_error(job_id, exc))
+
+
 async def _launch_transform_file(
     request: Request, tool: str, file: UploadFile, opts: dict,
 ) -> dict:
-    data, text = await _read_pdf_upload(file)
+    data, text = await _read_pdf_upload(file, allow_docx=tool == "paraphrase")
     is_pdf = (file.filename or "").lower().endswith(".pdf")
     slug, label = _TRANSFORM_META[tool]
     user = optional_user_from_request(request)
     uid = user["id"] if user else None
     title = file.filename or label
     job_id = _new_job(request, uid, slug, title)
-    _spawn(
-        _job_run_transform(job_id, uid, tool, title, text, data, file.filename, is_pdf, opts)
-    )
+    if tool == "paraphrase":
+        _spawn(_job_run_paraphrase_doc(
+            job_id, uid, title, text, data, file.filename, opts.get("style") or "standar"
+        ))
+    else:
+        _spawn(
+            _job_run_transform(job_id, uid, tool, title, text, data, file.filename, is_pdf, opts)
+        )
     return {"job_id": job_id, "status": "processing"}
 
 
@@ -860,7 +938,33 @@ def transform_report_ep(history_id: int, request: Request, dl: int = 0) -> Respo
     return _pdf_response(pdf, f"laporan-{history_id}.pdf", dl)
 
 
-def _require_pdf_upload(filename: str | None) -> None:
+@router.get("/transform-result/{history_id}")
+def transform_result_ep(
+    history_id: int, request: Request, fmt: str = "pdf", dl: int = 0
+) -> Response:
+    """Berkas HASIL parafrase (format asli): PDF, atau Word untuk DOCX/PDF."""
+    user = optional_user_from_request(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Perlu login.")
+    if fmt not in TRANSFORM_RESULT_MIME:
+        raise HTTPException(status_code=400, detail="Format harus pdf atau docx.")
+    uid = user["id"]
+    item = get_history_item(uid, history_id)
+    if not item or item.get("tool") != "paraphraser":
+        raise HTTPException(status_code=404, detail="Riwayat tidak ditemukan.")
+    f = get_tool_file_by_history(uid, history_id, TRANSFORM_RESULT_MIME[fmt])
+    if not f or not f.get("data"):
+        raise HTTPException(status_code=404, detail="Berkas hasil tidak tersedia.")
+    name = f.get("filename") or f"hasil.{fmt}"
+    disp = "attachment" if dl else "inline"
+    return Response(
+        content=f["data"],
+        media_type="application/pdf" if fmt == "pdf" else _DOCX_MIME,
+        headers={"Content-Disposition": f'{disp}; filename="{name}"'},
+    )
+
+
+def _require_pdf_upload(filename: str | None, allow_docx: bool = False) -> None:
     """Plagiarism Checker hanya menerima PDF.
 
     Laporan berformat identik (sorotan langsung di atas halaman asli) HANYA bisa
@@ -870,16 +974,22 @@ def _require_pdf_upload(filename: str | None) -> None:
     menempel teks (paste) bila hanya ingin skor, atau menyimpan dokumennya
     sebagai PDF lalu mengunggah ulang.
     """
-    if not (filename or "").lower().endswith(".pdf"):
-        raise HTTPException(
-            status_code=415,
-            detail=(
+    name = (filename or "").lower()
+    if name.endswith(".pdf") or (allow_docx and name.endswith(".docx")):
+        return
+    raise HTTPException(
+        status_code=415,
+        detail=(
+            "Unggah berkas PDF atau Word (.docx)."
+            if allow_docx
+            else (
                 "Untuk Plagiarism Checker, unggah berkas PDF. Dokumen Word (.docx) "
                 "tidak didukung karena laporan berformat identik tidak bisa dibuat. "
                 "Simpan dokumen Anda sebagai PDF lalu unggah ulang — atau tempel "
                 "teksnya langsung bila hanya ingin skor kemiripan."
-            ),
-        )
+            )
+        ),
+    )
 
 
 def _clean_doc_title(raw: str | None, fallback: str = "") -> str:
@@ -1595,7 +1705,7 @@ def _store_ai_file_result(
     return res, hist_id
 
 
-async def _read_pdf_upload(file: UploadFile) -> tuple[bytes, str]:
+async def _read_pdf_upload(file: UploadFile, allow_docx: bool = False) -> tuple[bytes, str]:
     """Baca unggahan PDF, validasi, ekstrak teks penuh (tanpa pemotongan)."""
     data = await file.read()
     if not data:
@@ -1604,7 +1714,7 @@ async def _read_pdf_upload(file: UploadFile) -> tuple[bytes, str]:
         raise HTTPException(
             status_code=413, detail=f"Berkas melebihi {MAX_UPLOAD_BYTES // (1024 * 1024)} MB."
         )
-    _require_pdf_upload(file.filename)
+    _require_pdf_upload(file.filename, allow_docx)
     try:
         text = extract_text(file.filename or "", data).strip()
     except ValueError as exc:

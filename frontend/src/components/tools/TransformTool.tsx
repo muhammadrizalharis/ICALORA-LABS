@@ -20,6 +20,8 @@ export interface TransformToolProps {
   optionKind?: "select" | "chips";
   optionValues?: OptionValue[];
   optionDefault?: string;
+  /** Unggahan Word (.docx) diterima dan hasilnya berformat sama dengan aslinya. */
+  keepFormat?: boolean;
 }
 
 type Mode = "text" | "pdf";
@@ -29,6 +31,7 @@ export default function TransformTool(props: TransformToolProps) {
     tool, textPath, filePath, submitLabel, textPlaceholder,
     optionField, optionLabel, optionKind = "select", optionValues = [],
     optionDefault = "",
+    keepFormat = false,
   } = props;
 
   const [mode, setMode] = useState<Mode>("text");
@@ -71,6 +74,8 @@ export default function TransformTool(props: TransformToolProps) {
           Diproses di latar belakang server. Dokumen panjang dipecah per bagian dan diolah
           menyeluruh tanpa pemotongan — kamu boleh menutup halaman ini. Unggah PDF agar laporan
           perbandingan (asli vs hasil, dengan sorotan perubahan) bisa diunduh.
+          {keepFormat &&
+            " Untuk PDF dan Word, hasilnya berformat sama dengan aslinya (gambar, tabel, dan tata letak tetap); PDF juga diberi versi Word yang bisa diedit."}
         </span>
       </div>
 
@@ -95,7 +100,7 @@ export default function TransformTool(props: TransformToolProps) {
               : "text-neutral-600 dark:text-neutral-300"
           }`}
         >
-          Unggah PDF
+          {keepFormat ? "Unggah PDF / Word" : "Unggah PDF"}
         </button>
       </div>
 
@@ -152,8 +157,12 @@ export default function TransformTool(props: TransformToolProps) {
             onChange={() => {}}
             onFile={setFile}
             uploadOnly
-            accept=".pdf"
-            acceptHint="Hanya PDF (maks 10 MB) — agar laporan perbandingan bisa dibuat"
+            accept={keepFormat ? ".pdf,.docx" : ".pdf"}
+            acceptHint={
+              keepFormat
+                ? "PDF atau Word .docx (maks 10 MB) — hasil berformat sama dengan aslinya"
+                : "Hanya PDF (maks 10 MB) — agar laporan perbandingan bisa dibuat"
+            }
             rows={10}
           />
         </div>

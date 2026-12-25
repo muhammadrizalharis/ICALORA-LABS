@@ -24,6 +24,7 @@ export default function ParaphraserTool() {
       optionKind="select"
       optionValues={STYLES}
       optionDefault="standar"
+      keepFormat
     />
   );
 }
