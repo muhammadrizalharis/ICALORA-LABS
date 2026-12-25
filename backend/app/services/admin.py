@@ -21,6 +21,7 @@ from sqlalchemy import text
 from app.core import seclog
 from app.core.clients import engine
 from app.services import auth as auth_svc
+from app.services import user_corpus
 
 # Daftar slug fitur yang bisa di-toggle. Sumber kebenaran untuk flag fitur.
 # Dipetakan dari endpoint /tools/* (lihat app/api/tools.py::_FEATURE_BY_PATH).
@@ -502,6 +503,7 @@ def delete_user(user_id: int) -> bool:
         c.execute(text("DELETE FROM tool_file WHERE user_id = :id"), {"id": user_id})
         c.execute(text("DELETE FROM tool_history WHERE user_id = :id"), {"id": user_id})
         c.execute(text("DELETE FROM tool_usage WHERE user_id = :id"), {"id": user_id})
+        user_corpus.delete_user_submissions(c, user_id)
         res = c.execute(text("DELETE FROM users WHERE id = :id"), {"id": user_id})
     return bool(res.rowcount)
 

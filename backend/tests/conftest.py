@@ -20,6 +20,16 @@ def _no_history_writes(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_corpus_submissions(request, monkeypatch):
+    """Uji tidak boleh menulis kiriman pengguna ke korpus sungguhan."""
+    if request.module.__name__.endswith("test_user_corpus"):
+        return
+    from app.services import user_corpus
+
+    monkeypatch.setattr(user_corpus, "submit", lambda *a, **k: False)
+
+
+@pytest.fixture(autouse=True)
 def _no_llm_replica(request, monkeypatch):
     """Uji tidak boleh memuat replika LLM sungguhan di GPU."""
     if request.module.__name__.endswith("test_llm_replica"):

@@ -36,8 +36,8 @@ const STEPS = [
 const TIPS = [
   { icon: "✅", t: "Gunakan teks minimal 40 kata agar deteksi lebih akurat." },
   { icon: "🌗", t: "Ganti tema terang/gelap/sistem lewat tombol di kanan atas." },
-  { icon: "🔒", t: "Dokumen diproses secara lokal (self-hosted) — privasi Anda terjaga." },
-  { icon: "📑", t: "Semua sumber bersifat akses-terbuka (CC0/CC-BY), jadi 100% legal." },
+  { icon: "🔒", t: "Dokumen diproses secara lokal (self-hosted); teks berkas yang diunggah disimpan sebagai pembanding, tidak ditampilkan ke pengguna lain." },
+  { icon: "📑", t: "Sumber utama bersifat akses-terbuka (CC0/CC-BY); kiriman pengguna hanya dipakai sebagai pembanding dan tidak ditampilkan." },
 ];
 
 const FAQ = [
@@ -47,7 +47,7 @@ const FAQ = [
   },
   {
     q: "Apakah data saya disimpan atau dijual?",
-    a: "Tidak. Platform ini self-hosted. Teks yang Anda periksa tidak dijual atau dibagikan ke pihak ketiga.",
+    a: "Tidak dijual dan tidak dibagikan ke pihak ketiga (platform ini self-hosted). Berkas asli dan hasilnya dihapus otomatis setelah 3 hari. Namun teks dari berkas yang Anda unggah disimpan sebagai pembanding bagi pengecekan berikutnya; isinya tidak ditampilkan kepada pengguna lain dan dihapus bila akun Anda dihapus. Teks yang ditempel langsung tidak disimpan ke korpus.",
   },
   {
     q: "Berapa biayanya?",

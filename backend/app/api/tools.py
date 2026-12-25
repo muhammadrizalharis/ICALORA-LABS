@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field, field_validator
 from app.core.config import get_settings
 from app.services import admin as admin_svc
 from app.services import billing as billing_svc
+from app.services import user_corpus
 from app.services.ai_detector import detect_ai
 from app.services.ai_detector.report_pdf import build_ai_report_pdf
 from app.services.auth import (
@@ -101,6 +102,12 @@ GRAMMAR_REPORT_MIME = "application/x-icalora-grammar-report"
 # MIME laporan alat transformasi (parafrase/humanize/rewrite/perbaikan): laporan
 # diff bersorotan (asli vs hasil) yang dibangun & di-cache saat job selesai.
 TRANSFORM_REPORT_MIME = "application/x-icalora-transform-report"
+# MIME berkas HASIL parafrase dokumen (format asli), terpisah dari laporan perbandingan.
+TRANSFORM_RESULT_MIME = {
+    "pdf": "application/x-icalora-transform-result-pdf",
+    "docx": "application/x-icalora-transform-result-docx",
+}
+_DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 # MIME laporan Daftar Isi Otomatis (struktur bab/sub-bab ber-jenjang).
 TOC_REPORT_MIME = "application/x-icalora-toc-report"
 # Batas waktu transkripsi (detik) agar tidak menahan worker pada berkas panjang.
@@ -145,6 +152,8 @@ _FEATURE_BY_PATH: dict[str, str] = {
     "toc": "toc-generator",
     "improve": "document-improver",
     "hidden-text": "hidden-text",
+    "hidden-text-async": "hidden-text",
+    "hidden-text-file-async": "hidden-text",
     "doc-chat": "doc-chat",
     "publikasi": "publikasi",
     "transcribe": "transcribe",
@@ -503,7 +512,9 @@ def word_count(body: TextIn, request: Request) -> dict:
 
 
 @router.post("/extract-text")
-async def extract_text_ep(file: UploadFile = File(...)) -> dict:  # noqa: B008
+async def extract_text_ep(  # noqa: B008
+    request: Request, file: UploadFile = File(...)  # noqa: B008
+) -> dict:
     data = await file.read()
     if not data:
         raise HTTPException(status_code=400, detail="Berkas kosong.")
@@ -540,6 +551,7 @@ async def extract_text_ep(file: UploadFile = File(...)) -> dict:  # noqa: B008
         )
     if len(text) > MAX_CHARS:
         text = text[:MAX_CHARS]
+    _submit_corpus(optional_user_from_request(request), "extract-text", file.filename, text)
     return {"filename": file.filename, "text": text, "chars": len(text)}
 
 
@@ -628,7 +640,7 @@ async def grammar_file_async_ep(  # noqa: B008
 ) -> dict:
     """Versi async grammar check dari BERKAS PDF; kembalikan `job_id` segera.
     Menyimpan PDF asli agar laporan berformat identik dengan sorotan masalah."""
-    data, text = await _read_pdf_upload(file)
+    data, text = await _read_pdf_upload(file, (), request, "grammar-checker")
     is_pdf = (file.filename or "").lower().endswith(".pdf")
     user = optional_user_from_request(request)
     uid = user["id"] if user else None
@@ -751,19 +763,93 @@ def _launch_transform_text(
     return {"job_id": job_id, "status": "processing"}
 
 
+def _store_paraphrase_doc(
+    user_id: int | None, title: str, original_text: str, data: bytes, filename: str | None,
+    style: str,
+) -> tuple[dict, int | None]:
+    """Parafrase DOCX/PDF dengan format tetap; simpan hasil, laporan, lalu berkas asli."""
+    from app.services.docformat.rewrite import paraphrase_docx, paraphrase_pdf
+
+    is_pdf = (filename or "").lower().endswith(".pdf")
+    out = (paraphrase_pdf if is_pdf else paraphrase_docx)(data, style)
+    label = _TRANSFORM_META["paraphrase"][1]
+    res = {
+        "style": out.style,
+        "original_text": out.original_text,
+        "result_text": out.result_text,
+        "tool_label": label,
+        "has_original_pdf": is_pdf,
+        "source_filename": filename,
+        "paragraphs_total": out.total,
+        "paragraphs_changed": out.changed,
+        "result_formats": sorted(out.files),
+        "summary": (
+            f"{out.changed} dari {out.total} paragraf diparafrase, sisanya dipertahankan "
+            "seperti asli."
+        ),
+    }
+    hist_id = None
+    if user_id is not None:
+        hist_id = record_history(user_id, "paraphraser", title, original_text[:200], res)
+        if hist_id:
+            stem = (filename or "dokumen").rsplit(".", 1)[0]
+            for fmt, blob in out.files.items():
+                save_tool_file(
+                    user_id, hist_id, f"hasil-{stem}.{fmt}", TRANSFORM_RESULT_MIME[fmt], blob
+                )
+            try:
+                report_pdf = render_pdf(
+                    transform_report_html(
+                        out.original_text, out.result_text,
+                        {"tool_label": label, "title": title},
+                    )
+                )
+                save_tool_file(
+                    user_id, hist_id, filename, TRANSFORM_REPORT_MIME, report_pdf, None
+                )
+            except Exception:  # noqa: BLE001, S110
+                pass  # laporan dibangun on-demand di endpoint
+            # Paling akhir: panel Informasi File membaca berkas terbaru.
+            save_tool_file(
+                user_id, hist_id, filename,
+                "application/pdf" if is_pdf else _DOCX_MIME, data, None,
+            )
+    return res, hist_id
+
+
+async def _job_run_paraphrase_doc(
+    job_id: str, user_id: int | None, title: str, text: str, data: bytes,
+    filename: str | None, style: str,
+) -> None:
+    try:
+        _, hist_id = await run_in_threadpool(
+            _store_paraphrase_doc, user_id, title, text, data, filename, style
+        )
+        complete_job(job_id, hist_id)
+    except Exception as exc:  # noqa: BLE001
+        fail_job(job_id, _job_error(job_id, exc))
+
+
 async def _launch_transform_file(
     request: Request, tool: str, file: UploadFile, opts: dict,
 ) -> dict:
-    data, text = await _read_pdf_upload(file)
+    data, text = await _read_pdf_upload(
+        file, (".docx",) if tool == "paraphrase" else (), request, tool
+    )
     is_pdf = (file.filename or "").lower().endswith(".pdf")
     slug, label = _TRANSFORM_META[tool]
     user = optional_user_from_request(request)
     uid = user["id"] if user else None
     title = file.filename or label
     job_id = _new_job(request, uid, slug, title)
-    _spawn(
-        _job_run_transform(job_id, uid, tool, title, text, data, file.filename, is_pdf, opts)
-    )
+    if tool == "paraphrase":
+        _spawn(_job_run_paraphrase_doc(
+            job_id, uid, title, text, data, file.filename, opts.get("style") or "standar"
+        ))
+    else:
+        _spawn(
+            _job_run_transform(job_id, uid, tool, title, text, data, file.filename, is_pdf, opts)
+        )
     return {"job_id": job_id, "status": "processing"}
 
 
@@ -860,7 +946,33 @@ def transform_report_ep(history_id: int, request: Request, dl: int = 0) -> Respo
     return _pdf_response(pdf, f"laporan-{history_id}.pdf", dl)
 
 
-def _require_pdf_upload(filename: str | None) -> None:
+@router.get("/transform-result/{history_id}")
+def transform_result_ep(
+    history_id: int, request: Request, fmt: str = "pdf", dl: int = 0
+) -> Response:
+    """Berkas HASIL parafrase (format asli): PDF, atau Word untuk DOCX/PDF."""
+    user = optional_user_from_request(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Perlu login.")
+    if fmt not in TRANSFORM_RESULT_MIME:
+        raise HTTPException(status_code=400, detail="Format harus pdf atau docx.")
+    uid = user["id"]
+    item = get_history_item(uid, history_id)
+    if not item or item.get("tool") != "paraphraser":
+        raise HTTPException(status_code=404, detail="Riwayat tidak ditemukan.")
+    f = get_tool_file_by_history(uid, history_id, TRANSFORM_RESULT_MIME[fmt])
+    if not f or not f.get("data"):
+        raise HTTPException(status_code=404, detail="Berkas hasil tidak tersedia.")
+    name = f.get("filename") or f"hasil.{fmt}"
+    disp = "attachment" if dl else "inline"
+    return Response(
+        content=f["data"],
+        media_type="application/pdf" if fmt == "pdf" else _DOCX_MIME,
+        headers={"Content-Disposition": f'{disp}; filename="{name}"'},
+    )
+
+
+def _require_pdf_upload(filename: str | None, extra_ext: tuple[str, ...] = ()) -> None:
     """Plagiarism Checker hanya menerima PDF.
 
     Laporan berformat identik (sorotan langsung di atas halaman asli) HANYA bisa
@@ -870,16 +982,22 @@ def _require_pdf_upload(filename: str | None) -> None:
     menempel teks (paste) bila hanya ingin skor, atau menyimpan dokumennya
     sebagai PDF lalu mengunggah ulang.
     """
-    if not (filename or "").lower().endswith(".pdf"):
-        raise HTTPException(
-            status_code=415,
-            detail=(
+    name = (filename or "").lower()
+    if name.endswith((".pdf", *extra_ext)):
+        return
+    raise HTTPException(
+        status_code=415,
+        detail=(
+            "Unggah berkas " + ", ".join(e.lstrip(".").upper() for e in (".pdf", *extra_ext)) + "."
+            if extra_ext
+            else (
                 "Untuk Plagiarism Checker, unggah berkas PDF. Dokumen Word (.docx) "
                 "tidak didukung karena laporan berformat identik tidak bisa dibuat. "
                 "Simpan dokumen Anda sebagai PDF lalu unggah ulang — atau tempel "
                 "teksnya langsung bila hanya ingin skor kemiripan."
-            ),
-        )
+            )
+        ),
+    )
 
 
 def _clean_doc_title(raw: str | None, fallback: str = "") -> str:
@@ -913,7 +1031,8 @@ def _semantic_budget(elapsed: float) -> float:
 
 
 async def _run_plagiarism_merged(
-    text: str, top_k: int, title_hint: str = "", exclude: dict | None = None
+    text: str, top_k: int, title_hint: str = "", exclude: dict | None = None,
+    user_id: int | None = None,
 ) -> dict:
     """Jalankan cek plagiarisme korpus lokal, lalu—bila diaktifkan—gabungkan
     sumber daring (tanpa-unduh) ke dalam skor yang sama. Galat daring tidak
@@ -992,7 +1111,9 @@ async def _run_plagiarism_merged(
     t_phase = time.monotonic()
     query_vectors = await embed_task
     _lap("embed_wait")
-    res = await run_in_threadpool(check_plagiarism, text, top_k, extra, exclude, query_vectors)
+    res = await run_in_threadpool(
+        check_plagiarism, text, top_k, extra, exclude, query_vectors, user_id
+    )
     _lap("local_check")
     res["online_merged"] = bool(extra)
     # Parafrase: bandingkan MAKNA dengan teks penuh paper kandidat (kata-demi-kata sudah dicek
@@ -1042,7 +1163,10 @@ async def plagiarism_ep(body: PlagiarismIn, request: Request) -> dict:
     _guard(body.text)
     ex = body.exclude.model_dump() if body.exclude else None
     try:
-        res = await _run_plagiarism_merged(body.text, body.top_k, exclude=ex)
+        user = optional_user_from_request(request)
+        res = await _run_plagiarism_merged(
+            body.text, body.top_k, exclude=ex, user_id=user["id"] if user else None
+        )
         _log(request, "plagiarism-checker", "Cek Plagiarisme", body.text[:200], res)
         return res
     except Exception as exc:  # noqa: BLE001
@@ -1111,8 +1235,11 @@ async def plagiarism_file_ep(  # noqa: B008
     _guard(text)
     ex = _exclude_from_query(exclude_bibliography, exclude_quotes, exclude_min_percent)
     try:
+        _user = optional_user_from_request(request)
+        _submit_corpus(_user, "plagiarism-checker", file.filename, text)
         res = await _run_plagiarism_merged(
-            text, min(max(top_k, 1), 60), _title_hint_from_filename(file.filename), ex
+            text, min(max(top_k, 1), 60), _title_hint_from_filename(file.filename), ex,
+            _user["id"] if _user else None,
         )
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=502, detail="Cek plagiarisme gagal.") from exc
@@ -1155,7 +1282,7 @@ async def _job_run_text(
     exclude: dict | None = None,
 ) -> None:
     try:
-        res = await _run_plagiarism_merged(text, top_k, exclude=exclude)
+        res = await _run_plagiarism_merged(text, top_k, exclude=exclude, user_id=user_id)
         res["doc_title"] = title
         hist_id = None
         if user_id is not None:
@@ -1188,8 +1315,10 @@ async def _job_run_file(
                 )
                 return
             _guard(text)
+            if user_id is not None:
+                user_corpus.submit(user_id, "plagiarism-checker", filename, text)
         res = await _run_plagiarism_merged(
-            text, top_k, _title_hint_from_filename(filename), exclude
+            text, top_k, _title_hint_from_filename(filename), exclude, user_id
         )
         title = _clean_doc_title(doc_title, filename or "Cek Plagiarisme")
         res["has_original_pdf"] = is_pdf
@@ -1258,6 +1387,8 @@ async def plagiarism_file_async_ep(  # noqa: B008
     _guard(text)
     user = optional_user_from_request(request)
     uid = user["id"] if user else None
+    if not scanned:
+        _submit_corpus(user, "plagiarism-checker", file.filename, text)
     is_pdf = (file.filename or "").lower().endswith(".pdf")
     ex = _exclude_from_query(exclude_bibliography, exclude_quotes, exclude_min_percent)
     title = _clean_doc_title(doc_title, file.filename or "Cek Plagiarisme")
@@ -1595,7 +1726,16 @@ def _store_ai_file_result(
     return res, hist_id
 
 
-async def _read_pdf_upload(file: UploadFile) -> tuple[bytes, str]:
+def _submit_corpus(user: dict | None, tool: str, filename: str | None, text: str) -> None:
+    """Simpan teks berkas unggahan baru ke korpus pembanding (latar belakang)."""
+    if user:
+        user_corpus.submit(user["id"], tool, filename, text)
+
+
+async def _read_pdf_upload(
+    file: UploadFile, extra_ext: tuple[str, ...] = (), request: Request | None = None,
+    tool: str = "upload",
+) -> tuple[bytes, str]:
     """Baca unggahan PDF, validasi, ekstrak teks penuh (tanpa pemotongan)."""
     data = await file.read()
     if not data:
@@ -1604,7 +1744,7 @@ async def _read_pdf_upload(file: UploadFile) -> tuple[bytes, str]:
         raise HTTPException(
             status_code=413, detail=f"Berkas melebihi {MAX_UPLOAD_BYTES // (1024 * 1024)} MB."
         )
-    _require_pdf_upload(file.filename)
+    _require_pdf_upload(file.filename, extra_ext)
     try:
         text = extract_text(file.filename or "", data).strip()
     except ValueError as exc:
@@ -1619,6 +1759,8 @@ async def _read_pdf_upload(file: UploadFile) -> tuple[bytes, str]:
             ),
         )
     _guard(text)
+    if request is not None:
+        _submit_corpus(optional_user_from_request(request), tool, file.filename, text)
     return data, text
 
 
@@ -1629,7 +1771,7 @@ async def ai_detect_file_ep(  # noqa: B008
 ) -> dict:
     """Deteksi AI dari BERKAS PDF asli; simpan PDF untuk laporan berformat identik
     (sorotan segmen di atas dokumen asli, seperti cek plagiarisme)."""
-    data, text = await _read_pdf_upload(file)
+    data, text = await _read_pdf_upload(file, (), request, "ai-detector")
     is_pdf = (file.filename or "").lower().endswith(".pdf")
     try:
         user = optional_user_from_request(request)
@@ -1665,7 +1807,7 @@ async def ai_detect_file_async_ep(  # noqa: B008
 ) -> dict:
     """Versi async deteksi AI dari berkas; kembalikan `job_id` segera (aman dari
     timeout proxy untuk dokumen besar)."""
-    data, text = await _read_pdf_upload(file)
+    data, text = await _read_pdf_upload(file, (), request, "ai-detector")
     is_pdf = (file.filename or "").lower().endswith(".pdf")
     user = optional_user_from_request(request)
     uid = user["id"] if user else None
@@ -1751,7 +1893,7 @@ async def toc_file_async_ep(  # noqa: B008
     request: Request,
     file: UploadFile = File(...),  # noqa: B008
 ) -> dict:
-    data, text = await _read_pdf_upload(file)
+    data, text = await _read_pdf_upload(file, (), request, "daftar-isi")
     is_pdf = (file.filename or "").lower().endswith(".pdf")
     user = optional_user_from_request(request)
     uid = user["id"] if user else None
@@ -1796,6 +1938,89 @@ def improve_ep(body: ImproveIn, request: Request) -> dict:
         return res
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=502, detail="LLM gagal.") from exc
+
+
+_HIDDEN_DOCX_MIME = "application/x-icalora-hidden-text-docx"
+
+
+def _store_hidden_result(
+    user_id: int | None, title: str, preview: str, filename: str | None,
+    text: str | None, data: bytes | None,
+) -> tuple[dict, int | None]:
+    from app.services.hidden_text.job import run_file, run_text
+
+    res, docx = run_text(text) if data is None else run_file(filename or "", data)
+    res["source_filename"] = filename
+    hist_id = None
+    if user_id is not None:
+        hist_id = record_history(user_id, "hidden-text", title, preview[:200], res)
+        if hist_id:
+            stem = (filename or "dokumen").rsplit(".", 1)[0]
+            save_tool_file(user_id, hist_id, f"koreksi-{stem}.docx", _HIDDEN_DOCX_MIME, docx)
+    return res, hist_id
+
+
+async def _job_run_hidden(
+    job_id: str, user_id: int | None, title: str, preview: str, filename: str | None,
+    text: str | None, data: bytes | None,
+) -> None:
+    try:
+        _, hist_id = await run_in_threadpool(
+            _store_hidden_result, user_id, title, preview, filename, text, data
+        )
+        complete_job(job_id, hist_id)
+    except Exception as exc:  # noqa: BLE001
+        fail_job(job_id, _job_error(job_id, exc))
+
+
+@router.post("/hidden-text-async")
+async def hidden_text_async_ep(body: HiddenTextIn, request: Request) -> dict:
+    _guard(body.text)
+    user = optional_user_from_request(request)
+    uid = user["id"] if user else None
+    title = body.text[:60].strip() or "Cek Hidden Text & Typo"
+    job_id = _new_job(request, uid, "hidden-text", title)
+    _spawn(_job_run_hidden(job_id, uid, title, body.text, None, body.text, None))
+    return {"job_id": job_id, "status": "processing"}
+
+
+@router.post("/hidden-text-file-async")
+async def hidden_text_file_async_ep(  # noqa: B008
+    request: Request,
+    file: UploadFile = File(...),  # noqa: B008
+) -> dict:
+    """Berkas PDF/DOCX/TXT: koreksi seluruh dokumen + deteksi teks tersembunyi."""
+    data, text = await _read_pdf_upload(
+        file, (".docx", ".txt", ".md", ".csv", ".tex"), request, "hidden-text"
+    )
+    user = optional_user_from_request(request)
+    uid = user["id"] if user else None
+    title = file.filename or "Cek Hidden Text & Typo"
+    job_id = _new_job(request, uid, "hidden-text", title)
+    _spawn(_job_run_hidden(job_id, uid, title, text, file.filename, None, data))
+    return {"job_id": job_id, "status": "processing"}
+
+
+@router.get("/hidden-text-result/{history_id}")
+def hidden_text_result_ep(history_id: int, request: Request, dl: int = 1) -> Response:
+    """Unduh berkas Word hasil koreksi."""
+    user = optional_user_from_request(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Perlu login.")
+    uid = user["id"]
+    item = get_history_item(uid, history_id)
+    if not item or item.get("tool") != "hidden-text":
+        raise HTTPException(status_code=404, detail="Riwayat tidak ditemukan.")
+    f = get_tool_file_by_history(uid, history_id, _HIDDEN_DOCX_MIME)
+    if not f or not f.get("data"):
+        raise HTTPException(status_code=404, detail="Berkas Word tidak tersedia.")
+    name = f.get("filename") or "koreksi.docx"
+    disp = "attachment" if dl else "inline"
+    return Response(
+        content=f["data"],
+        media_type=_DOCX_MIME,
+        headers={"Content-Disposition": f'{disp}; filename="{name}"'},
+    )
 
 
 @router.post("/hidden-text")

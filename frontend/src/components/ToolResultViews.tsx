@@ -695,15 +695,27 @@ const COUNT_LABELS: Record<string, string> = {
   control: "Karakter kontrol",
 };
 
-function HiddenTextView({ result }: { result: Record<string, unknown> }) {
+const TYPO_KIND_LABEL: Record<string, string> = {
+  ejaan: "Ejaan",
+  "tanda baca": "Tanda baca",
+  spasi: "Spasi",
+  huruf: "Huruf besar/kecil",
+};
+
+export function HiddenTextView({ result }: { result: Record<string, unknown> }) {
   const risk = (result.risk as string) ?? "bersih";
   const counts = (result.counts as Record<string, number>) ?? {};
   const findings = Array.isArray(result.findings)
     ? (result.findings as Record<string, unknown>[])
     : [];
   const typos = Array.isArray(result.typos) ? (result.typos as Record<string, unknown>[]) : [];
+  const hiddenContent = Array.isArray(result.hidden_content)
+    ? (result.hidden_content as Record<string, unknown>[])
+    : [];
   const total = num(result.total_hidden) ?? findings.length;
   const tone = RISK_TONE[risk] ?? "var(--brand)";
+  const corrected = typeof result.corrected_text === "string" ? result.corrected_text : "";
+  const summary = typeof result.summary === "string" ? result.summary : "";
 
   return (
     <div className="space-y-5">
@@ -711,12 +723,31 @@ function HiddenTextView({ result }: { result: Record<string, unknown> }) {
         <Pill tone={tone}>Risiko: {risk}</Pill>
         <div className="text-sm text-neutral-600 dark:text-neutral-300">
           <span className="font-semibold text-neutral-900 dark:text-neutral-100">{total}</span>{" "}
-          karakter tersembunyi · {typos.length} typo
+          karakter tersembunyi · {hiddenContent.length} teks tersembunyi di berkas ·{" "}
+          {typos.length} jenis kesalahan diperbaiki
         </div>
       </div>
+      {summary && <p className="text-sm text-neutral-600 dark:text-neutral-300">{summary}</p>}
+
+      {hiddenContent.length > 0 && (
+        <Section title={`Teks Tersembunyi di Berkas (${hiddenContent.length})`}>
+          <ul className="space-y-2 text-sm">
+            {hiddenContent.map((h, i) => (
+              <li key={i} className="rounded-lg border border-c surface px-3 py-2">
+                <div className="text-xs text-neutral-400">
+                  {(h.where as string) ?? ""} · {(h.reason as string) ?? ""}
+                </div>
+                <div className="mt-0.5 break-words font-mono text-red-500">
+                  {(h.text as string) ?? ""}
+                </div>
+              </li>
+            ))}
+          </ul>
+        </Section>
+      )}
 
       {Object.values(counts).some((v) => v > 0) && (
-        <Section title="Rincian Temuan">
+        <Section title="Rincian Karakter Tersembunyi">
           <div className="grid gap-2 sm:grid-cols-3 lg:grid-cols-5">
             {Object.entries(COUNT_LABELS).map(([k, label]) => (
               <div key={k} className="rounded-lg border border-c surface px-3 py-2 text-center">
@@ -760,29 +791,48 @@ function HiddenTextView({ result }: { result: Record<string, unknown> }) {
         </Section>
       )}
 
-      {typos.length > 0 && (
-        <Section title={`Dugaan Typo (${typos.length})`}>
-          <ul className="space-y-1.5">
-            {typos.slice(0, 50).map((t, i) => (
-              <li key={i} className="flex items-center gap-2 text-sm">
-                <span className="font-mono text-red-500 line-through">
-                  {(t.word as string) ?? (t.original as string) ?? ""}
-                </span>
-                {(t.suggestion as string) && (
-                  <>
-                    <span className="text-neutral-400">→</span>
-                    <span className="font-mono text-emerald-600 dark:text-emerald-400">
-                      {t.suggestion as string}
-                    </span>
-                  </>
+      <Section title={`Kesalahan yang Diperbaiki (${typos.length})`}>
+        {typos.length === 0 ? (
+          <p className="text-sm text-neutral-500">
+            Tidak ditemukan kesalahan ejaan, tanda baca, atau spasi.
+          </p>
+        ) : (
+          <ul className="space-y-2">
+            {typos.slice(0, 200).map((t, i) => (
+              <li key={i} className="text-sm">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="rounded-full border border-c px-2 py-0.5 text-[10px] text-neutral-500">
+                    {TYPO_KIND_LABEL[t.kind as string] ?? (t.kind as string)}
+                  </span>
+                  <span className="whitespace-pre font-mono text-red-500 line-through">
+                    {(t.wrong as string) ?? ""}
+                  </span>
+                  <span className="text-neutral-400">→</span>
+                  <span className="whitespace-pre font-mono text-emerald-600 dark:text-emerald-400">
+                    {(t.suggestion as string) ?? ""}
+                  </span>
+                  {(num(t.count) ?? 1) > 1 && (
+                    <span className="text-xs text-neutral-400">×{num(t.count)}</span>
+                  )}
+                </div>
+                {typeof t.context === "string" && t.context && (
+                  <div className="mt-0.5 text-xs text-neutral-400">{t.context}</div>
                 )}
               </li>
             ))}
           </ul>
+        )}
+      </Section>
+
+      {corrected && (
+        <Section title="Teks yang Benar" right={<CopyButton text={corrected} />}>
+          <p className="max-h-96 overflow-auto whitespace-pre-wrap text-sm leading-relaxed text-neutral-700 dark:text-neutral-300">
+            {corrected}
+          </p>
         </Section>
       )}
 
-      {typeof result.cleaned_text === "string" && total > 0 && (
+      {!corrected && typeof result.cleaned_text === "string" && total > 0 && (
         <Section
           title="Teks Bersih"
           right={<CopyButton text={result.cleaned_text as string} />}

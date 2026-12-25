@@ -29,8 +29,9 @@ export default function ToolEngineBanner({ slug }: { slug: string }) {
         </div>
         <p className="mt-0.5 text-neutral-600 dark:text-neutral-300">
           Semua pemrosesan berjalan di infrastruktur ICALORA-LABS sendiri (self-hosted); isi
-          dokumenmu tidak diteruskan ke layanan pihak ketiga. Hasilnya tersimpan paling lama 3 hari,
-          lalu dihapus otomatis demi privasi.
+          dokumenmu tidak diteruskan ke layanan pihak ketiga. Berkas asli dan hasilnya tersimpan paling lama 3 hari,
+          lalu dihapus otomatis. Teks dari berkas yang diunggah disimpan sebagai pembanding
+          pengecekan berikutnya dan tidak ditampilkan kepada pengguna lain.
         </p>
       </div>
     </div>

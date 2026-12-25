@@ -111,6 +111,7 @@ def _human_samples(n: int, exclude_ids: set[int]) -> list[tuple[int, str, str]]:
                     SELECT id, title, text_zstd, word_count
                     FROM corpus_documents
                     WHERE id >= :start AND text_zstd IS NOT NULL
+                      AND source <> 'icalora_user'
                       AND word_count BETWEEN :lo AND :hi
                     ORDER BY id LIMIT 1
                     """
@@ -148,6 +149,7 @@ def _indonesian_human_samples(need: int, exclude_ids: set[int], scan_cap: int = 
                     SELECT id, title, text_zstd
                     FROM corpus_documents
                     WHERE id >= :start AND text_zstd IS NOT NULL
+                      AND source <> 'icalora_user'
                       AND word_count BETWEEN :lo AND :hi
                     ORDER BY id LIMIT 60
                     """

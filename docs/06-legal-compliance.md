@@ -39,7 +39,7 @@ Dokumen ini merangkum aturan main agar ICALORA-LABS aman secara hukum. **Ini buk
 
 ## Privasi Data Pengguna
 
-- Dokumen yang diunggah pengguna adalah **milik pengguna** — jangan masukkan ke korpus publik tanpa izin eksplisit.
+- Dokumen yang diunggah pengguna adalah **milik pengguna**. Teks berkas yang diunggah disimpan sebagai pembanding internal (`source='icalora_user'`), tidak pernah ditampilkan ke pengguna lain, tidak dijual, dan dihapus saat akun dihapus; berkas asli dihapus setelah 3 hari. Pengguna diberi tahu di Metodologi, Cara Pakai, dan banner alat. Teks tempel tidak disimpan.
 - Enkripsi at-rest; sediakan opsi **hapus otomatis** setelah proses.
 - Patuhi regulasi privasi yang relevan (mis. UU PDP Indonesia, dan GDPR bila melayani UE).
 - Kebijakan privasi & ToS yang jelas untuk pengguna.

@@ -29,6 +29,7 @@ from app.ingest.common import (
     minhash_from_bytes,
     text_metrics,
 )
+from app.services import user_corpus
 from app.services.embedding import embed_chunks_budgeted
 from app.services.llm.provider import get_llm
 from app.services.textnorm import fold_for_detection
@@ -755,6 +756,7 @@ def check_plagiarism(
     extra_candidates: list[dict] | None = None,
     exclude: dict | None = None,
     query_vectors: tuple[list[list[float]], int] | None = None,
+    user_id: int | None = None,
 ) -> dict:
     """Bandingkan `doc` dengan korpus; kembalikan laporan kemiripan.
 
@@ -821,7 +823,37 @@ def check_plagiarism(
             doi_rows = conn.execute(
                 _BY_DOI, {"dois": list(doi_wanted), "k": 50}
             ).all()
-    ranked = sorted(best.values(), key=lambda x: x["cos"], reverse=True)[:top_k]
+    ranked_all = sorted(best.values(), key=lambda x: x["cos"], reverse=True)
+    # Kiriman pengguna: potongan dikumpulkan per kiriman menjadi satu kandidat teks-penuh.
+    user_shas = [
+        r["row"].external_id.split(":", 1)[0]
+        for r in ranked_all
+        if r["row"].source == user_corpus.SOURCE
+    ]
+    ranked = [r for r in ranked_all if r["row"].source != user_corpus.SOURCE][:top_k]
+    user_sources: list[dict] = []
+    if user_shas:
+        try:
+            cands = user_corpus.build_candidates(user_shas, user_id)
+        except Exception:  # noqa: BLE001
+            _log.warning("Kandidat kiriman pengguna gagal dimuat", exc_info=True)
+            cands = []
+        for cand in cands:
+            user_sources.append(
+                {
+                    "doc_id": None,
+                    "source": user_corpus.SOURCE,
+                    "external_id": None,
+                    "doi": None,
+                    "title": cand["title"],
+                    "pub_year": cand["pub_year"],
+                    "semantic_similarity": 0.0,
+                    "lexical_similarity": 0.0,
+                    "similarity": 0.0,
+                    "snippet": "",
+                    "_fulltext": cand["body"],
+                }
+            )
     # Dokumen hasil pencocokan DOI dimasukkan sebagai kandidat teks-penuh.
     # Skor semantiknya tidak dipalsukan (cos=0); copy_index tingkat-kalimat,
     # MinHash, dan reverse-containment yang menilai kemiripan sebenarnya.
@@ -852,6 +884,8 @@ def check_plagiarism(
                 "_fulltext": fulltext,
             }
         )
+
+    sources.extend(user_sources)
 
     # Kandidat sumber daring (tanpa-unduh) digabungkan ke pencocokan teks.
     online_sources: list[dict] = []

@@ -152,6 +152,11 @@ export default function HistoryResultView({ item }: { item: HistoryItemFull }) {
     )
     .map(([k, v]) => [k, v as number]);
 
+  const resultFormats = Array.isArray(result.result_formats)
+    ? (result.result_formats as string[])
+    : [];
+  const resultSummary =
+    item.tool === "paraphraser" && typeof result.summary === "string" ? result.summary : null;
   const sources = Array.isArray(result.sources)
     ? (result.sources as Record<string, unknown>[])
     : [];
@@ -178,12 +183,33 @@ export default function HistoryResultView({ item }: { item: HistoryItemFull }) {
         </div>
         {feature && (
           <div className="flex shrink-0 items-center gap-2">
+            {resultFormats.map((fmt) => (
+              <a
+                key={fmt}
+                href={`${API_BASE}/tools/transform-result/${item.id}?fmt=${fmt}&dl=1`}
+                className="rounded-lg bg-[color:var(--brand)] px-4 py-2 text-sm font-medium text-white hover:opacity-90"
+              >
+                {fmt === "pdf"
+                  ? "Unduh Hasil (PDF, format asli)"
+                  : resultFormats.includes("pdf")
+                    ? "Unduh Versi Word"
+                    : "Unduh Hasil (Word, format asli)"}
+              </a>
+            ))}
+            {item.tool === "hidden-text" && result.has_docx === true && (
+              <a
+                href={`${API_BASE}/tools/hidden-text-result/${item.id}`}
+                className="rounded-lg bg-[color:var(--brand)] px-4 py-2 text-sm font-medium text-white hover:opacity-90"
+              >
+                Unduh Word
+              </a>
+            )}
             {PDF_REPORT_ENDPOINT[item.tool] && (
               <a
                 href={`${API_BASE}/tools/${PDF_REPORT_ENDPOINT[item.tool]}/${item.id}?dl=1`}
                 className="rounded-lg border border-c surface-2 px-4 py-2 text-sm font-medium text-neutral-700 hover:bg-neutral-50 dark:text-neutral-200 dark:hover:bg-neutral-900"
               >
-                Unduh PDF
+                {resultFormats.length > 0 ? "Unduh Laporan Perbandingan" : "Unduh PDF"}
               </a>
             )}
             <Link
@@ -195,6 +221,12 @@ export default function HistoryResultView({ item }: { item: HistoryItemFull }) {
           </div>
         )}
       </div>
+
+      {resultSummary && (
+        <p className="rounded-xl border border-c surface-2 px-4 py-3 text-sm text-neutral-700 dark:text-neutral-200">
+          {resultSummary}
+        </p>
+      )}
 
       {isPlagiarism ? (
         <PlagiarismReport
