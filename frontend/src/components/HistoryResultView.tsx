@@ -196,6 +196,14 @@ export default function HistoryResultView({ item }: { item: HistoryItemFull }) {
                     : "Unduh Hasil (Word, format asli)"}
               </a>
             ))}
+            {item.tool === "hidden-text" && result.has_docx === true && (
+              <a
+                href={`${API_BASE}/tools/hidden-text-result/${item.id}`}
+                className="rounded-lg bg-[color:var(--brand)] px-4 py-2 text-sm font-medium text-white hover:opacity-90"
+              >
+                Unduh Word
+              </a>
+            )}
             {PDF_REPORT_ENDPOINT[item.tool] && (
               <a
                 href={`${API_BASE}/tools/${PDF_REPORT_ENDPOINT[item.tool]}/${item.id}?dl=1`}

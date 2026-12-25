@@ -151,6 +151,8 @@ _FEATURE_BY_PATH: dict[str, str] = {
     "toc": "toc-generator",
     "improve": "document-improver",
     "hidden-text": "hidden-text",
+    "hidden-text-async": "hidden-text",
+    "hidden-text-file-async": "hidden-text",
     "doc-chat": "doc-chat",
     "publikasi": "publikasi",
     "transcribe": "transcribe",
@@ -827,7 +829,9 @@ async def _job_run_paraphrase_doc(
 async def _launch_transform_file(
     request: Request, tool: str, file: UploadFile, opts: dict,
 ) -> dict:
-    data, text = await _read_pdf_upload(file, allow_docx=tool == "paraphrase")
+    data, text = await _read_pdf_upload(
+        file, (".docx",) if tool == "paraphrase" else ()
+    )
     is_pdf = (file.filename or "").lower().endswith(".pdf")
     slug, label = _TRANSFORM_META[tool]
     user = optional_user_from_request(request)
@@ -964,7 +968,7 @@ def transform_result_ep(
     )
 
 
-def _require_pdf_upload(filename: str | None, allow_docx: bool = False) -> None:
+def _require_pdf_upload(filename: str | None, extra_ext: tuple[str, ...] = ()) -> None:
     """Plagiarism Checker hanya menerima PDF.
 
     Laporan berformat identik (sorotan langsung di atas halaman asli) HANYA bisa
@@ -975,13 +979,13 @@ def _require_pdf_upload(filename: str | None, allow_docx: bool = False) -> None:
     sebagai PDF lalu mengunggah ulang.
     """
     name = (filename or "").lower()
-    if name.endswith(".pdf") or (allow_docx and name.endswith(".docx")):
+    if name.endswith((".pdf", *extra_ext)):
         return
     raise HTTPException(
         status_code=415,
         detail=(
-            "Unggah berkas PDF atau Word (.docx)."
-            if allow_docx
+            "Unggah berkas " + ", ".join(e.lstrip(".").upper() for e in (".pdf", *extra_ext)) + "."
+            if extra_ext
             else (
                 "Untuk Plagiarism Checker, unggah berkas PDF. Dokumen Word (.docx) "
                 "tidak didukung karena laporan berformat identik tidak bisa dibuat. "
@@ -1705,7 +1709,9 @@ def _store_ai_file_result(
     return res, hist_id
 
 
-async def _read_pdf_upload(file: UploadFile, allow_docx: bool = False) -> tuple[bytes, str]:
+async def _read_pdf_upload(
+    file: UploadFile, extra_ext: tuple[str, ...] = ()
+) -> tuple[bytes, str]:
     """Baca unggahan PDF, validasi, ekstrak teks penuh (tanpa pemotongan)."""
     data = await file.read()
     if not data:
@@ -1714,7 +1720,7 @@ async def _read_pdf_upload(file: UploadFile, allow_docx: bool = False) -> tuple[
         raise HTTPException(
             status_code=413, detail=f"Berkas melebihi {MAX_UPLOAD_BYTES // (1024 * 1024)} MB."
         )
-    _require_pdf_upload(file.filename, allow_docx)
+    _require_pdf_upload(file.filename, extra_ext)
     try:
         text = extract_text(file.filename or "", data).strip()
     except ValueError as exc:
@@ -1906,6 +1912,87 @@ def improve_ep(body: ImproveIn, request: Request) -> dict:
         return res
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=502, detail="LLM gagal.") from exc
+
+
+_HIDDEN_DOCX_MIME = "application/x-icalora-hidden-text-docx"
+
+
+def _store_hidden_result(
+    user_id: int | None, title: str, preview: str, filename: str | None,
+    text: str | None, data: bytes | None,
+) -> tuple[dict, int | None]:
+    from app.services.hidden_text.job import run_file, run_text
+
+    res, docx = run_text(text) if data is None else run_file(filename or "", data)
+    res["source_filename"] = filename
+    hist_id = None
+    if user_id is not None:
+        hist_id = record_history(user_id, "hidden-text", title, preview[:200], res)
+        if hist_id:
+            stem = (filename or "dokumen").rsplit(".", 1)[0]
+            save_tool_file(user_id, hist_id, f"koreksi-{stem}.docx", _HIDDEN_DOCX_MIME, docx)
+    return res, hist_id
+
+
+async def _job_run_hidden(
+    job_id: str, user_id: int | None, title: str, preview: str, filename: str | None,
+    text: str | None, data: bytes | None,
+) -> None:
+    try:
+        _, hist_id = await run_in_threadpool(
+            _store_hidden_result, user_id, title, preview, filename, text, data
+        )
+        complete_job(job_id, hist_id)
+    except Exception as exc:  # noqa: BLE001
+        fail_job(job_id, _job_error(job_id, exc))
+
+
+@router.post("/hidden-text-async")
+async def hidden_text_async_ep(body: HiddenTextIn, request: Request) -> dict:
+    _guard(body.text)
+    user = optional_user_from_request(request)
+    uid = user["id"] if user else None
+    title = body.text[:60].strip() or "Cek Hidden Text & Typo"
+    job_id = _new_job(request, uid, "hidden-text", title)
+    _spawn(_job_run_hidden(job_id, uid, title, body.text, None, body.text, None))
+    return {"job_id": job_id, "status": "processing"}
+
+
+@router.post("/hidden-text-file-async")
+async def hidden_text_file_async_ep(  # noqa: B008
+    request: Request,
+    file: UploadFile = File(...),  # noqa: B008
+) -> dict:
+    """Berkas PDF/DOCX/TXT: koreksi seluruh dokumen + deteksi teks tersembunyi."""
+    data, text = await _read_pdf_upload(file, (".docx", ".txt", ".md", ".csv", ".tex"))
+    user = optional_user_from_request(request)
+    uid = user["id"] if user else None
+    title = file.filename or "Cek Hidden Text & Typo"
+    job_id = _new_job(request, uid, "hidden-text", title)
+    _spawn(_job_run_hidden(job_id, uid, title, text, file.filename, None, data))
+    return {"job_id": job_id, "status": "processing"}
+
+
+@router.get("/hidden-text-result/{history_id}")
+def hidden_text_result_ep(history_id: int, request: Request, dl: int = 1) -> Response:
+    """Unduh berkas Word hasil koreksi."""
+    user = optional_user_from_request(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Perlu login.")
+    uid = user["id"]
+    item = get_history_item(uid, history_id)
+    if not item or item.get("tool") != "hidden-text":
+        raise HTTPException(status_code=404, detail="Riwayat tidak ditemukan.")
+    f = get_tool_file_by_history(uid, history_id, _HIDDEN_DOCX_MIME)
+    if not f or not f.get("data"):
+        raise HTTPException(status_code=404, detail="Berkas Word tidak tersedia.")
+    name = f.get("filename") or "koreksi.docx"
+    disp = "attachment" if dl else "inline"
+    return Response(
+        content=f["data"],
+        media_type=_DOCX_MIME,
+        headers={"Content-Disposition": f'{disp}; filename="{name}"'},
+    )
 
 
 @router.post("/hidden-text")

@@ -319,7 +319,8 @@ def scan_pdf_hidden(data: bytes) -> list[dict]:
                         reason = "mode render tak terlihat (tidak digambar)"
                 elif not rect.intersects(page.rect):
                     reason = "di luar halaman"
-                elif sp["size"] <= 1.0:
+                elif sp["size"] <= 1.0 and len(re.findall(r"[^\W\d_]{2,}", text)) >= 3:
+                    # Tanda kecil penerbit (mis. "Pdf_Folio:445") bukan teks siluman.
                     reason = "ukuran huruf ≤ 1 pt"
                 elif sp.get("opacity", 1.0) == 0 or min(sp["color"]) >= 0.96:
                     if _flat(rect, page):

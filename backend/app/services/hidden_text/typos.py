@@ -205,6 +205,13 @@ def _case_edit(orig, start, a, b, aw, bw, lower_forms) -> Edit | None:
     return None
 
 
+def _local(text: str, e: Edit) -> tuple[str, str]:
+    """Cuplikan pendek di sekitar suntingan (satu kata kiri-kanan) sebelum dan sesudah."""
+    left = re.search(r"\S*$", text[:e.start]).group(0)[-20:]
+    right = re.match(r"\S*", text[e.end:]).group(0)[:20]
+    return left + text[e.start:e.end] + right, left + e.new + right
+
+
 def apply_edits(text: str, edits: list[Edit]) -> str:
     out, pos = [], 0
     for e in sorted(edits, key=lambda e: e.start):
@@ -328,6 +335,8 @@ def find_corrections(texts: list[str], budget_seconds: float = 900.0) -> tuple[
     first: dict[tuple, str] = {}
     for i, edits in enumerate(per_para):
         for e in edits:
+            if e.kind != "ejaan":
+                e.wrong, e.right = _local(texts[i], e)
             key = (e.kind, e.wrong, e.right)
             counts[key] += 1
             first.setdefault(key, _context(texts[i], e.start, e.end))

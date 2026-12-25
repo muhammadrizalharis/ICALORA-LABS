@@ -18,11 +18,11 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-async function pollJob(jobId: string): Promise<void> {
+async function pollJob(jobId: string): Promise<number | undefined> {
   const deadline = Date.now() + MAX_POLL_MS;
   for (;;) {
     const job = await apiGet<JobState>(`/tools/job/${jobId}`);
-    if (job.status === "done") return;
+    if (job.status === "done") return job.history_id;
     if (job.status === "error") {
       throw new Error(job.error || "Proses gagal di server.");
     }
@@ -51,4 +51,16 @@ export async function submitTransformFileJob(
 ): Promise<void> {
   const start = await apiUpload<JobStart>(path, file, fields);
   await pollJob(start.job_id);
+}
+
+// Kirim ke endpoint job (teks JSON atau berkas), tunggu selesai, lalu kembalikan ID riwayat.
+export async function runJobForHistory(
+  path: string,
+  input: { body: Record<string, unknown> } | { file: File },
+): Promise<number | undefined> {
+  const start =
+    "file" in input
+      ? await apiUpload<JobStart>(path, input.file)
+      : await apiPost<JobStart>(path, input.body);
+  return pollJob(start.job_id);
 }
