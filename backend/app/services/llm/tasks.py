@@ -4,13 +4,19 @@ chat, grader, reader-reactions, resume-builder."""
 from __future__ import annotations
 
 import json
+import logging
 import re
 import secrets
+import time
+from collections.abc import Callable
 from pathlib import Path
 
+from app.services.docformat.common import language
 from app.services.llm import replica
 from app.services.llm.provider import get_llm, get_replica_llm
 from app.services.textnorm import fold_for_detection, looks_like_injection
+
+logger = logging.getLogger(__name__)
 
 _JSON_RE = re.compile(r"\{.*\}|\[.*\]", re.DOTALL)
 
@@ -427,6 +433,114 @@ def _llm_transform_long(system: str, text: str, *, temperature: float) -> str:
     return "\n\n".join(parts).strip()
 
 
+_UNIT_MARK_RE = re.compile(r"\[\[\s*(\d+)\s*\]\]")
+_UNIT_BATCH_CHARS = 3200
+_UNIT_BATCH_MAX = 10
+
+
+def _parse_units(raw: str) -> dict[int, str]:
+    """"[[1]] teks [[2]] teks" -> {1: teks, 2: teks}; penanda ganda dianggap rusak."""
+    marks = list(_UNIT_MARK_RE.finditer(raw))
+    if not marks:
+        return {}
+    out: dict[int, str] = {}
+    twice: set[int] = set()
+    for m, nxt in zip(marks, [*marks[1:], None], strict=True):
+        n = int(m.group(1))
+        if n in out:
+            twice.add(n)
+        out[n] = raw[m.end(): nxt.start() if nxt else len(raw)].strip()
+    return {n: t for n, t in out.items() if t and n not in twice}
+
+
+_LANG_RULE = {
+    "en": "\n\nLANGUAGE: the text is in English. Write the result in ENGLISH. Do not translate.",
+    "id": "\n\nBAHASA: teksnya berbahasa Indonesia. Tulis hasilnya dalam BAHASA INDONESIA.",
+}
+
+
+def _language_rule(text: str) -> str:
+    """Tanpa ini model cenderung ikut bahasa prompt: teks Inggris berubah menjadi Indonesia."""
+    return _LANG_RULE.get(language(text) or "", "")
+
+
+def rewrite_units(
+    system: str,
+    units: list[str],
+    *,
+    temperature: float,
+    check: Callable[[int, str], bool],
+    budget_seconds: float,
+    retry_note: str = "",
+) -> list[str | None]:
+    """Ubah tiap unit lewat LLM (beberapa unit per panggilan, ditandai [[n]]).
+
+    `check(i, hasil)` menentukan hasil layak dipakai. Unit yang ditolak dicoba sekali lagi
+    sendirian; bila tetap gagal atau waktu habis nilainya None (pemanggil memakai teks asli).
+    """
+    llm = get_llm()
+    results: list[str | None] = [None] * len(units)
+    deadline = time.monotonic() + budget_seconds
+
+    def call(model, chunk: str, temp: float) -> str:
+        left = deadline - time.monotonic()
+        if left < 5:
+            return ""
+        return model.chat(
+            [{"role": "system", "content": system + _language_rule(chunk)},
+             {"role": "user", "content": chunk}],
+            temperature=temp, max_tokens=max(512, min(6144, len(chunk) // 2 + 400)),
+            num_ctx=_TRANSFORM_NUM_CTX, timeout=min(_TRANSFORM_CALL_TIMEOUT, left),
+        )
+
+    def run_batch(model, chunk: str) -> dict[int, str]:
+        for attempt in range(2):
+            try:
+                return _parse_units(call(model, chunk, temperature))
+            except Exception:  # noqa: BLE001 - timeout/5xx sesaat; unit dicoba lagi satu per satu
+                if attempt:
+                    logger.warning("satu kelompok unit gagal diproses LLM", exc_info=True)
+        return {}
+
+    batches: list[str] = []
+    cur: list[str] = []
+    cur_lang = None
+    for i, unit in enumerate(units, 1):
+        lang = language(unit)
+        if cur and (sum(map(len, cur)) + len(unit) > _UNIT_BATCH_CHARS
+                    or len(cur) >= _UNIT_BATCH_MAX
+                    or (lang and cur_lang and lang != cur_lang)):
+            batches.append("\n\n".join(cur))
+            cur, cur_lang = [], None
+        cur_lang = lang or cur_lang
+        cur.append(f"[[{i}]] {unit}")
+    if cur:
+        batches.append("\n\n".join(cur))
+    answers = replica.map_chunks(
+        llm, batches, run_batch, num_ctx=_TRANSFORM_NUM_CTX, make_replica=get_replica_llm
+    )
+    for parsed in answers:
+        for n, out in parsed.items():
+            if 1 <= n <= len(units) and check(n - 1, out):
+                results[n - 1] = out
+
+    for i, unit in enumerate(units):
+        if results[i] is not None or deadline - time.monotonic() < 15:
+            continue
+        words = max(5, int(len(unit.split()) * 0.93))
+        note = f"\n\n({retry_note.format(words=words)})" if retry_note else ""
+        try:
+            raw = call(llm, f"[[{i + 1}]] {unit}{note}", max(0.1, temperature - 0.2))
+        except Exception:  # noqa: BLE001 - unit ini memakai teks asli
+            logger.warning("pengulangan unit gagal", exc_info=True)
+            continue
+        # Untuk satu bagian, model kadang tidak menulis ulang penandanya.
+        out = _parse_units(raw).get(i + 1) if "[[" in raw else raw.strip()
+        if out and check(i, out):
+            results[i] = out
+    return results
+
+
 PARAPHRASE_STYLES = {
     "standar": "standar dan netral",
     "formal": "formal dan baku",
@@ -468,18 +582,49 @@ _PARAPHRASE_TEMPS = {"akademik_q1": 0.35}
 
 
 def paraphrase(text: str, style: str = "standar") -> dict:
+    key, system, temperature = _paraphrase_prompt(style)
+    result = _llm_transform_long(system + _language_rule(text), text, temperature=temperature)
+    return {"result": result, "style": key}
+
+
+_PARAPHRASE_LAYOUT_RULES = (
+    "\n\nATURAN TAMBAHAN (menang atas aturan lain):\n"
+    "- Teks dibagi menjadi beberapa bagian berpenanda [[1]], [[2]], dan seterusnya. Balas dengan "
+    "penanda yang sama, urut, satu bagian per penanda. Jangan menggabung atau memecah bagian.\n"
+    "- Penanda ⟦k⟧ atau ⟦k:teks⟧ mewakili sitasi, istilah, atau rumus. Salin PERSIS dan tepat satu "
+    "kali; posisinya boleh menyesuaikan kalimat baru.\n"
+    "- Panjang tiap bagian 90-100% dari aslinya: JANGAN lebih panjang, jangan pula meringkas.\n"
+    "- Semua angka, satuan, sitasi seperti [12] atau (Nama, 2020), nama orang, singkatan, dan "
+    "kutipan langsung dalam tanda petik tidak boleh berubah.\n"
+    "- Tulis dalam bahasa yang sama dengan aslinya, tanpa markdown dan tanpa penjelasan."
+)
+_PARAPHRASE_RETRY = (
+    "Penting: maksimal {words} kata, semua angka dan penanda harus tetap ada, "
+    "dan susunan kalimat harus berbeda dari aslinya."
+)
+
+
+def _paraphrase_prompt(style: str) -> tuple[str, str, float]:
+    """(gaya, prompt sistem, suhu)"""
     key = (style or "").strip().lower()
     if key not in PARAPHRASE_STYLES:
         key = "standar"
-    system = _PARAPHRASE_SYSTEMS.get(key)
-    if system is None:
-        desc = PARAPHRASE_STYLES[key]
-        system = (
-            f"Parafrasekan teks pengguna dengan gaya {desc}, pertahankan makna "
-            "dan bahasa aslinya. Balas HANYA hasil parafrase."
-        )
-    result = _llm_transform_long(system, text, temperature=_PARAPHRASE_TEMPS.get(key, 0.7))
-    return {"result": result, "style": key}
+    system = _PARAPHRASE_SYSTEMS.get(key) or (
+        f"Parafrasekan teks pengguna dengan gaya {PARAPHRASE_STYLES[key]}, pertahankan makna "
+        "dan bahasa aslinya. Balas HANYA hasil parafrase."
+    )
+    return key, system, _PARAPHRASE_TEMPS.get(key, 0.7)
+
+
+def paraphrase_units(
+    units: list[str], style: str, check: Callable[[int, str], bool], budget_seconds: float
+) -> tuple[str, list[str | None]]:
+    """Parafrase per paragraf untuk dokumen yang formatnya harus tetap."""
+    key, system, temperature = _paraphrase_prompt(style)
+    return key, rewrite_units(
+        system + _PARAPHRASE_LAYOUT_RULES, units, temperature=min(temperature, 0.6),
+        check=check, budget_seconds=budget_seconds, retry_note=_PARAPHRASE_RETRY,
+    )
 
 
 def humanize(text: str) -> dict:
