@@ -25,6 +25,7 @@ _NEAREST = text(
            1 - (e.embedding <=> CAST(:qvec AS halfvec(1024))) AS cos_sim
     FROM corpus_embeddings e
     JOIN corpus_documents d ON d.id = e.doc_id
+    WHERE d.source <> 'icalora_user'
     ORDER BY e.embedding <=> CAST(:qvec AS halfvec(1024))
     LIMIT :k
     """

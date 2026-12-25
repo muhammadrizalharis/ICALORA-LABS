@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field, field_validator
 from app.core.config import get_settings
 from app.services import admin as admin_svc
 from app.services import billing as billing_svc
+from app.services import user_corpus
 from app.services.ai_detector import detect_ai
 from app.services.ai_detector.report_pdf import build_ai_report_pdf
 from app.services.auth import (
@@ -511,7 +512,9 @@ def word_count(body: TextIn, request: Request) -> dict:
 
 
 @router.post("/extract-text")
-async def extract_text_ep(file: UploadFile = File(...)) -> dict:  # noqa: B008
+async def extract_text_ep(  # noqa: B008
+    request: Request, file: UploadFile = File(...)  # noqa: B008
+) -> dict:
     data = await file.read()
     if not data:
         raise HTTPException(status_code=400, detail="Berkas kosong.")
@@ -548,6 +551,7 @@ async def extract_text_ep(file: UploadFile = File(...)) -> dict:  # noqa: B008
         )
     if len(text) > MAX_CHARS:
         text = text[:MAX_CHARS]
+    _submit_corpus(optional_user_from_request(request), "extract-text", file.filename, text)
     return {"filename": file.filename, "text": text, "chars": len(text)}
 
 
@@ -636,7 +640,7 @@ async def grammar_file_async_ep(  # noqa: B008
 ) -> dict:
     """Versi async grammar check dari BERKAS PDF; kembalikan `job_id` segera.
     Menyimpan PDF asli agar laporan berformat identik dengan sorotan masalah."""
-    data, text = await _read_pdf_upload(file)
+    data, text = await _read_pdf_upload(file, (), request, "grammar-checker")
     is_pdf = (file.filename or "").lower().endswith(".pdf")
     user = optional_user_from_request(request)
     uid = user["id"] if user else None
@@ -830,7 +834,7 @@ async def _launch_transform_file(
     request: Request, tool: str, file: UploadFile, opts: dict,
 ) -> dict:
     data, text = await _read_pdf_upload(
-        file, (".docx",) if tool == "paraphrase" else ()
+        file, (".docx",) if tool == "paraphrase" else (), request, tool
     )
     is_pdf = (file.filename or "").lower().endswith(".pdf")
     slug, label = _TRANSFORM_META[tool]
@@ -1027,7 +1031,8 @@ def _semantic_budget(elapsed: float) -> float:
 
 
 async def _run_plagiarism_merged(
-    text: str, top_k: int, title_hint: str = "", exclude: dict | None = None
+    text: str, top_k: int, title_hint: str = "", exclude: dict | None = None,
+    user_id: int | None = None,
 ) -> dict:
     """Jalankan cek plagiarisme korpus lokal, lalu—bila diaktifkan—gabungkan
     sumber daring (tanpa-unduh) ke dalam skor yang sama. Galat daring tidak
@@ -1106,7 +1111,9 @@ async def _run_plagiarism_merged(
     t_phase = time.monotonic()
     query_vectors = await embed_task
     _lap("embed_wait")
-    res = await run_in_threadpool(check_plagiarism, text, top_k, extra, exclude, query_vectors)
+    res = await run_in_threadpool(
+        check_plagiarism, text, top_k, extra, exclude, query_vectors, user_id
+    )
     _lap("local_check")
     res["online_merged"] = bool(extra)
     # Parafrase: bandingkan MAKNA dengan teks penuh paper kandidat (kata-demi-kata sudah dicek
@@ -1156,7 +1163,10 @@ async def plagiarism_ep(body: PlagiarismIn, request: Request) -> dict:
     _guard(body.text)
     ex = body.exclude.model_dump() if body.exclude else None
     try:
-        res = await _run_plagiarism_merged(body.text, body.top_k, exclude=ex)
+        user = optional_user_from_request(request)
+        res = await _run_plagiarism_merged(
+            body.text, body.top_k, exclude=ex, user_id=user["id"] if user else None
+        )
         _log(request, "plagiarism-checker", "Cek Plagiarisme", body.text[:200], res)
         return res
     except Exception as exc:  # noqa: BLE001
@@ -1225,8 +1235,11 @@ async def plagiarism_file_ep(  # noqa: B008
     _guard(text)
     ex = _exclude_from_query(exclude_bibliography, exclude_quotes, exclude_min_percent)
     try:
+        _user = optional_user_from_request(request)
+        _submit_corpus(_user, "plagiarism-checker", file.filename, text)
         res = await _run_plagiarism_merged(
-            text, min(max(top_k, 1), 60), _title_hint_from_filename(file.filename), ex
+            text, min(max(top_k, 1), 60), _title_hint_from_filename(file.filename), ex,
+            _user["id"] if _user else None,
         )
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=502, detail="Cek plagiarisme gagal.") from exc
@@ -1269,7 +1282,7 @@ async def _job_run_text(
     exclude: dict | None = None,
 ) -> None:
     try:
-        res = await _run_plagiarism_merged(text, top_k, exclude=exclude)
+        res = await _run_plagiarism_merged(text, top_k, exclude=exclude, user_id=user_id)
         res["doc_title"] = title
         hist_id = None
         if user_id is not None:
@@ -1302,8 +1315,10 @@ async def _job_run_file(
                 )
                 return
             _guard(text)
+            if user_id is not None:
+                user_corpus.submit(user_id, "plagiarism-checker", filename, text)
         res = await _run_plagiarism_merged(
-            text, top_k, _title_hint_from_filename(filename), exclude
+            text, top_k, _title_hint_from_filename(filename), exclude, user_id
         )
         title = _clean_doc_title(doc_title, filename or "Cek Plagiarisme")
         res["has_original_pdf"] = is_pdf
@@ -1372,6 +1387,8 @@ async def plagiarism_file_async_ep(  # noqa: B008
     _guard(text)
     user = optional_user_from_request(request)
     uid = user["id"] if user else None
+    if not scanned:
+        _submit_corpus(user, "plagiarism-checker", file.filename, text)
     is_pdf = (file.filename or "").lower().endswith(".pdf")
     ex = _exclude_from_query(exclude_bibliography, exclude_quotes, exclude_min_percent)
     title = _clean_doc_title(doc_title, file.filename or "Cek Plagiarisme")
@@ -1709,8 +1726,15 @@ def _store_ai_file_result(
     return res, hist_id
 
 
+def _submit_corpus(user: dict | None, tool: str, filename: str | None, text: str) -> None:
+    """Simpan teks berkas unggahan baru ke korpus pembanding (latar belakang)."""
+    if user:
+        user_corpus.submit(user["id"], tool, filename, text)
+
+
 async def _read_pdf_upload(
-    file: UploadFile, extra_ext: tuple[str, ...] = ()
+    file: UploadFile, extra_ext: tuple[str, ...] = (), request: Request | None = None,
+    tool: str = "upload",
 ) -> tuple[bytes, str]:
     """Baca unggahan PDF, validasi, ekstrak teks penuh (tanpa pemotongan)."""
     data = await file.read()
@@ -1735,6 +1759,8 @@ async def _read_pdf_upload(
             ),
         )
     _guard(text)
+    if request is not None:
+        _submit_corpus(optional_user_from_request(request), tool, file.filename, text)
     return data, text
 
 
@@ -1745,7 +1771,7 @@ async def ai_detect_file_ep(  # noqa: B008
 ) -> dict:
     """Deteksi AI dari BERKAS PDF asli; simpan PDF untuk laporan berformat identik
     (sorotan segmen di atas dokumen asli, seperti cek plagiarisme)."""
-    data, text = await _read_pdf_upload(file)
+    data, text = await _read_pdf_upload(file, (), request, "ai-detector")
     is_pdf = (file.filename or "").lower().endswith(".pdf")
     try:
         user = optional_user_from_request(request)
@@ -1781,7 +1807,7 @@ async def ai_detect_file_async_ep(  # noqa: B008
 ) -> dict:
     """Versi async deteksi AI dari berkas; kembalikan `job_id` segera (aman dari
     timeout proxy untuk dokumen besar)."""
-    data, text = await _read_pdf_upload(file)
+    data, text = await _read_pdf_upload(file, (), request, "ai-detector")
     is_pdf = (file.filename or "").lower().endswith(".pdf")
     user = optional_user_from_request(request)
     uid = user["id"] if user else None
@@ -1867,7 +1893,7 @@ async def toc_file_async_ep(  # noqa: B008
     request: Request,
     file: UploadFile = File(...),  # noqa: B008
 ) -> dict:
-    data, text = await _read_pdf_upload(file)
+    data, text = await _read_pdf_upload(file, (), request, "daftar-isi")
     is_pdf = (file.filename or "").lower().endswith(".pdf")
     user = optional_user_from_request(request)
     uid = user["id"] if user else None
@@ -1964,7 +1990,9 @@ async def hidden_text_file_async_ep(  # noqa: B008
     file: UploadFile = File(...),  # noqa: B008
 ) -> dict:
     """Berkas PDF/DOCX/TXT: koreksi seluruh dokumen + deteksi teks tersembunyi."""
-    data, text = await _read_pdf_upload(file, (".docx", ".txt", ".md", ".csv", ".tex"))
+    data, text = await _read_pdf_upload(
+        file, (".docx", ".txt", ".md", ".csv", ".tex"), request, "hidden-text"
+    )
     user = optional_user_from_request(request)
     uid = user["id"] if user else None
     title = file.filename or "Cek Hidden Text & Typo"
