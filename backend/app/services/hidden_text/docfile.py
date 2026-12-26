@@ -16,7 +16,8 @@ from docx.oxml.ns import qn
 from app.services.docformat import docx_edit
 from app.services.docformat.common import one_line
 from app.services.docformat.pdf_edit import PdfEditor
-from app.services.docformat.pdf_to_docx import build_docx
+from app.services.docformat.pdf_to_docx import build_docx, has_inline_formula, raw_text
+from app.services.hidden_text import _BIDI, _HOMOGLYPHS, _INVISIBLE
 from app.services.hidden_text.typos import Edit, TypoReport, find_corrections
 
 logger = logging.getLogger(__name__)
@@ -26,6 +27,7 @@ _XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 _INDEX_FIELD_RE = re.compile(r"^\s*(?:XE|TC|TA|INDEX|TOC|TOA|PAGEREF|NOTEREF)\b", re.IGNORECASE)
 _TOC_STYLE_RE = re.compile(r"^(?:toc|index|table of|daftar isi|tabel isi)", re.IGNORECASE)
 _WORD_NS_BOOL_OFF = {"0", "false", "off", "none"}
+_RTL_RE = re.compile(r"[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]")
 MAX_HIDDEN_ITEMS = 100
 
 
@@ -100,13 +102,50 @@ def _apply_to_paragraph(text: str, segs: list[_Seg], edits: list[Edit]) -> list[
     return ok
 
 
-def correct_docx(doc) -> tuple[str, TypoReport]:
+def _clean_chars(text: str) -> list[str]:
+    """Pengganti tiap karakter: karakter siluman dibuang, huruf tiruan di dalam kata Latin
+    dikembalikan. Teks beraksara Arab dan simbol Yunani/Kiril yang berdiri sendiri dibiarkan."""
+    out = list(text)
+    rtl = bool(_RTL_RE.search(text))
+    for i, c in enumerate(text):
+        if not rtl and (c in _INVISIBLE or c in _BIDI):
+            out[i] = ""
+    for m in re.finditer(r"[^\W\d_]+", "".join(out)) if any(c in _HOMOGLYPHS for c in text) else ():
+        if not re.search(r"[A-Za-z]", m.group(0)):
+            continue
+        seen = -1
+        for i, c in enumerate(out):
+            seen += len(c)
+            if c and m.start() <= seen < m.end():
+                out[i] = _HOMOGLYPHS.get(c, c)
+    return out
+
+
+def strip_hidden_chars(doc) -> None:
+    """Buang karakter siluman langsung di w:t; format run tidak berubah."""
+    for _, text, segs in _paragraphs(doc):
+        if not any(c in _INVISIBLE or c in _BIDI or c in _HOMOGLYPHS for c in text):
+            continue
+        clean = _clean_chars(text)
+        for s in segs:
+            cur = s.el.text or ""
+            new = "".join(clean[s.start:s.start + len(cur)])
+            if new != cur:
+                _write_t(s.el, new)
+
+
+def correct_docx(
+    doc, skip: frozenset[str] = frozenset(), from_pdf: bool = False
+) -> tuple[str, TypoReport]:
     """Perbaiki typo langsung di w:t. Kembalikan (teks benar, laporan)."""
+    strip_hidden_chars(doc)
     paras = _paragraphs(doc)
     texts = [t for _, t, _ in paras]
-    per_para, report = find_corrections(texts)
+    per_para, report = find_corrections(texts, skip=skip)
     applied_total: dict[tuple, int] = {}
     for (_, text, segs), edits in zip(paras, per_para, strict=True):
+        if from_pdf:  # awal paragraf bisa berupa sambungan kalimat setelah rumus/halaman
+            edits = [e for e in edits if e.kind != "huruf" or e.start > 0]
         if not edits:
             continue
         for e in _apply_to_paragraph(text, segs, edits):
@@ -346,15 +385,19 @@ class FileResult:
 
 def check_file(filename: str, data: bytes) -> FileResult:
     name = (filename or "").lower()
+    skip: frozenset[str] = frozenset()
     if name.endswith(".pdf"):
         hidden = scan_pdf_hidden(data)
         ed = PdfEditor(data)
+        skip = frozenset(
+            one_line(p.prefix + raw_text(ed, p)) for p in ed.paras if has_inline_formula(p)
+        )
         doc = docx_edit.open_docx(build_docx(ed))
     else:
         hidden = scan_docx_hidden(docx_edit.open_docx(data))
         doc = docx_edit.open_docx(data)
     before = docx_edit.full_text(doc)
-    corrected, report = correct_docx(doc)
+    corrected, report = correct_docx(doc, skip, from_pdf=name.endswith(".pdf"))
     buf = io.BytesIO()
     doc.save(buf)
     return FileResult(before, corrected, report, hidden, buf.getvalue())

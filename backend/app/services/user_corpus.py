@@ -23,6 +23,8 @@ SOURCE = "icalora_user"
 MIN_WORDS = 150
 CHUNK_CHARS = 4000
 MAX_SUBMISSIONS_PER_CHECK = 10
+EMBED_BATCH = 16  # dokumen panjang dalam satu panggilan melewati batas waktu server embedding
+SOURCE_LABEL = "Kiriman pengguna"
 # Kiriman orang lain dilewati bila selisihnya sudah ada di kiriman lama milik pengecek.
 OWN_CONTAINMENT_SKIP = 0.80
 LABEL = "Kiriman pengguna ICALORA-LABS"
@@ -116,7 +118,10 @@ def store(user_id: int, tool: str, filename: str, doc: str) -> int:
     title = _title(sha, now)
     wrote = 0
     if todo:
-        vecs = get_llm().embed_batch([ch for _, ch in todo])
+        llm = get_llm()
+        vecs = []
+        for lo in range(0, len(todo), EMBED_BATCH):
+            vecs += llm.embed_batch([ch for _, ch in todo[lo:lo + EMBED_BATCH]])
         if len(vecs) != len(todo):
             raise RuntimeError("Embedding tidak lengkap; kiriman dicoba lagi nanti")
         with engine.begin() as c:
@@ -186,6 +191,16 @@ def _full_text(conn, sha: str) -> str:
     return " ".join(decompress_text(r.text_zstd) for r in rows if r.text_zstd)
 
 
+def others(shas: list[str], first_user: dict[str, int], user_id: int | None) -> list[str]:
+    """Kiriman yang bukan milik pengecek, dibatasi SETELAH miliknya disisihkan.
+
+    Dibatasi lebih dulu, revisi milik sendiri (paling mirip, jadi paling atas) akan menghabiskan
+    jatah dan menyembunyikan kecocokan dengan kiriman orang lain.
+    """
+    mine = {s for s in shas if user_id and first_user.get(s) == user_id}
+    return [s for s in shas if s not in mine][:MAX_SUBMISSIONS_PER_CHECK]
+
+
 def build_candidates(shas: list[str], user_id: int | None) -> list[dict]:
     """Ubah tetangga korpus `icalora_user` menjadi kandidat teks-penuh per kiriman.
 
@@ -197,7 +212,7 @@ def build_candidates(shas: list[str], user_id: int | None) -> list[dict]:
     from app.services.plagiarism import _shingles, _words
 
     ensure_schema()
-    shas = list(dict.fromkeys(shas))[:MAX_SUBMISSIONS_PER_CHECK]
+    shas = list(dict.fromkeys(shas))
     out: list[dict] = []
     with engine.connect() as c:
         first = {
@@ -225,10 +240,8 @@ def build_candidates(shas: list[str], user_id: int | None) -> list[dict]:
             ).all()
             own_old = [(r.created_at, r.sha256) for r in own_rows]
         own_shingles: list[tuple[datetime, set[str]]] = []
-        for sha in shas:
-            first_at, first_user = first.get(sha, (None, None))
-            if user_id and first_user == user_id:
-                continue
+        for sha in others(shas, {k: v[1] for k, v in first.items()}, user_id):
+            first_at = first.get(sha, (None, None))[0]
             if first_at is not None:
                 if not own_shingles and own_old:
                     own_shingles = [

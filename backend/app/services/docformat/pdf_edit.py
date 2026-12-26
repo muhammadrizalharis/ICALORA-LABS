@@ -233,10 +233,15 @@ def _group(lines: list[Line]) -> list[Para]:
     pitch: float | None = None
 
     def right_edge(ln: Line) -> float:
-        same = [o.x1 for o in lines
-                if abs(o.size - ln.size) < 0.6 and o.x0 - 4 * ln.size < ln.x0 < o.x1]
-        same = [x for x in same if x < ln.x0 + 1.6 * max(ln.x1 - ln.x0, 1)] or [ln.x1]
-        return max(same)
+        """Tepi kanan kolom tempat baris ini berada (kelompok ujung baris yang sejajar)."""
+        near = sorted(o.x1 for o in lines if abs(o.size - ln.size) < 0.6
+                      and abs(o.x0 - ln.x0) < 5 * ln.size and o.x1 > ln.x1 - 1)
+        for i, x in enumerate(near):
+            group = [v for v in near[i:] if v < x + 2.5]
+            if len(group) >= 3:
+                return group[-1]
+        limit = ln.x0 + 1.6 * max(ln.x1 - ln.x0, 1)
+        return max([x for x in near if x < limit] or [ln.x1])
 
     def flush() -> None:
         nonlocal cur, pitch
@@ -336,6 +341,8 @@ def _build_text(par: Para, vocab: Counter) -> None:
                 runs[-1] = (text if _keeps_hyphen(text, nxt, vocab) else text[:-1], st)
             elif text.endswith("\u00ad"):
                 runs[-1] = (text[:-1], st)
+            elif re.search(r"\w[-–]$", text) and nxt[:1].isalnum():
+                runs[-1] = (text, st)  # "PCA-" + "FCM", "2016–" + "2017": tanpa spasi
             else:
                 runs[-1] = (text + " ", st)
     merged: list[list] = []
@@ -387,6 +394,8 @@ def _is_editable(par: Para) -> bool:
         return False
     if any("\ufffd" in s.text or re.search(r"[\ue000-\uf8ff]", s.text) for s in spans):
         return False
+    if any(st.shift and any(c.isalpha() for c in t) for o in par.objects.values() for t, st in o):
+        return False  # variabel berindeks (X_ij): rumus sebaris dibiarkan seperti aslinya
     objects = sum(len(t) for o in par.objects.values() for t, _ in o)
     return objects <= 0.5 * max(1, len(par.text))
 
@@ -407,6 +416,9 @@ class PdfEditor:
         if self.doc.needs_pass:
             raise ValueError("PDF terkunci kata sandi. Buka kuncinya lalu unggah ulang.")
         self._xref_start = self.doc.xref_length()
+        self._raw = data
+        self._checked = False
+        self._draw_cache: dict[int, list[pymupdf.Rect]] = {}
         self.tables: dict[int, list[pymupdf.Rect]] = {}
         self.lines: dict[int, list[Line]] = {}
         self.paras: list[Para] = []
@@ -433,7 +445,46 @@ class PdfEditor:
         self._join_continuations()
         self.paras = [p for p in self.paras if p.lines]
         for par in self.paras:
-            par.editable = par.editable and _is_editable(par)
+            # Potongan kalimat (sambungannya tidak ditemukan) tidak bisa diparafrase dengan benar.
+            shown = MARK_RE.sub(lambda m: m.group(2) or "", par.text)
+            if (shown[:1].islower() and not par.prefix) or not _TERMINAL_RE.search(shown):
+                par.editable = False
+        for par in self.paras:
+            par.editable = (
+                par.editable and _is_editable(par) and not self._has_foreign_marks(par)
+            )
+
+    def _has_foreign_marks(self, par: Para) -> bool:
+        """Ada tanda yang menempel pada kata tetapi bukan bagian teks paragraf (garis atas X̄,
+        garis bawah, sorotan warna)? Bila katanya pindah, tanda itu tertinggal."""
+        for number in {ln.page for ln in par.lines}:
+            mine = [ln for ln in par.lines if ln.page == number]
+            own = {id(ln) for ln in mine}
+            area = pymupdf.Rect(min(ln.x0 for ln in mine), min(ln.y0 for ln in mine),
+                                max(ln.x1 for ln in mine), max(ln.y1 for ln in mine))
+            boxes = [
+                pymupdf.Rect(o.x0, o.base - 0.3 * o.size, o.x1, o.base)
+                for o in self.lines[number] if id(o) not in own
+            ]
+            boxes += [
+                r for r in self._drawings(number)
+                if not (r.x0 <= area.x0 + 2 and r.x1 >= area.x1 - 2)  # bingkai/pita selebar kolom
+            ]
+            for r in boxes:
+                if r.x1 < area.x0 or r.x0 > area.x1 or r.y1 < area.y0 - 4 or r.y0 > area.y1 + 4:
+                    continue
+                if any(r.x0 < ln.x1 - 0.5 and r.x1 > ln.x0 + 0.5
+                       and r.y0 < ln.base + 0.25 * ln.size and r.y1 > ln.y0 - 0.12 * ln.size
+                       for ln in mine):
+                    return True
+        return False
+
+    def _drawings(self, number: int) -> list[pymupdf.Rect]:
+        if number not in self._draw_cache:
+            self._draw_cache[number] = [
+                pymupdf.Rect(d["rect"]) for d in self.doc[number].get_cdrawings()
+            ]
+        return self._draw_cache[number]
 
     def _join_continuations(self) -> None:
         """Kalimat yang terpotong kolom/halaman disatukan supaya diparafrase utuh."""
@@ -577,7 +628,29 @@ class PdfEditor:
         return rows if i == len(words) else None
 
     # ── Menulis ke PDF ──────────────────────────────────────────────────────
+    def drop_harmful(self) -> None:
+        """Uji penghapusan pada salinan; paragraf yang ikut menghapus/menggeser huruf lain
+        (simbol berkotak tinggi seperti σ di baris tetangga) dikembalikan ke teks aslinya."""
+        self._checked = True
+        pages: dict[int, list[Para]] = {}
+        for par in self.paras:
+            if par.new_text is not None:
+                for number in {ln.page for ln in par.lines}:
+                    pages.setdefault(number, []).append(par)
+        with pymupdf.open(stream=self._raw, filetype="pdf") as trial:
+            for number, pars in pages.items():
+                before = _glyphs(trial[number])
+                if not _damaged(trial, number, before, pars):
+                    continue
+                for par in pars:
+                    if par.new_text is not None and _damaged(self._raw, number, before, [par]):
+                        logger.info("halaman %d: satu paragraf dipertahankan demi simbol di "
+                                    "sekitarnya", number + 1)
+                        par.new_text = None
+
     def apply(self) -> None:
+        if not self._checked:
+            self.drop_harmful()
         self._xref_start = self.doc.xref_length()
         by_page: dict[int, list[tuple[Para, Line]]] = {}
         jobs = []
@@ -594,18 +667,7 @@ class PdfEditor:
         links = {n: self._take_links(n, items) for n, items in by_page.items()}
         for number, items in by_page.items():
             page = self.doc[number]
-            for _, ln in items:
-                # Pita tipis setinggi badan huruf: semua huruf baris ini kena, baris tetangga aman.
-                page.add_redact_annot(
-                    pymupdf.Rect(ln.x0 - 0.3, ln.base - 0.36 * ln.size,
-                                 ln.x1 + 0.3, ln.base - 0.24 * ln.size),
-                    fill=False,
-                )
-            page.apply_redactions(
-                images=pymupdf.PDF_REDACT_IMAGE_NONE,
-                graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
-                text=pymupdf.PDF_REDACT_TEXT_REMOVE,
-            )
+            _erase(page, [ln for _, ln in items])
         writers: dict[tuple[int, int], pymupdf.TextWriter] = {}
         for par, rows, size in jobs:
             justify = self._justified(par)
@@ -705,6 +767,52 @@ class PdfEditor:
             if t:
                 out.append(t)
         return "\n\n".join(out)
+
+
+def _erase(page: pymupdf.Page, lines: list[Line]) -> None:
+    for ln in lines:
+        # Pita tipis setinggi badan huruf: semua huruf baris ini kena, baris tetangga aman.
+        page.add_redact_annot(
+            pymupdf.Rect(ln.x0 - 0.3, ln.base - 0.36 * ln.size,
+                         ln.x1 + 0.3, ln.base - 0.24 * ln.size),
+            fill=False,
+        )
+    page.apply_redactions(
+        images=pymupdf.PDF_REDACT_IMAGE_NONE,
+        graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+        text=pymupdf.PDF_REDACT_TEXT_REMOVE,
+    )
+
+
+def _glyphs(page: pymupdf.Page) -> Counter:
+    return Counter(
+        (c["c"], round(c["origin"][0]), round(c["origin"][1]))
+        for b in page.get_text("rawdict")["blocks"] for ln in b.get("lines", [])
+        for s in ln["spans"] for c in s["chars"] if not c["c"].isspace()
+    )
+
+
+def _damaged(source, number: int, before: Counter, pars: list[Para]) -> bool:
+    """True bila menghapus baris-baris ini mengubah huruf lain, atau menyisakan hurufnya."""
+    own = source if isinstance(source, pymupdf.Document) else None
+    doc = own or pymupdf.open(stream=source, filetype="pdf")
+    try:
+        lines = [ln for p in pars for ln in p.lines if ln.page == number]
+        _erase(doc[number], lines)
+        after = _glyphs(doc[number])
+    finally:
+        if own is None:
+            doc.close()
+
+    def mine(g: tuple) -> bool:
+        return any(ln.x0 - 1.5 <= g[1] <= ln.x1 + 1.5 and abs(g[2] - ln.base) < 0.6 * ln.size
+                   for ln in lines)
+
+    # Koordinat dibulatkan, jadi pergeseran pembulatan 1 pt bukan kerusakan.
+    lost = [g for g in before - after if not mine(g)
+            and not any((g[0], g[1] + dx, g[2] + dy) in after
+                        for dx in (-1, 0, 1) for dy in (-1, 0, 1))]
+    return bool(lost) or any(mine(g) for g in after) or any(g not in before for g in after)
 
 
 def _object_text(par: Para, n: int) -> str:

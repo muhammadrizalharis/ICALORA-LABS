@@ -6,8 +6,10 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from collections import defaultdict, deque
 from collections.abc import Iterator
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
@@ -963,12 +965,9 @@ def transform_result_ep(
     f = get_tool_file_by_history(uid, history_id, TRANSFORM_RESULT_MIME[fmt])
     if not f or not f.get("data"):
         raise HTTPException(status_code=404, detail="Berkas hasil tidak tersedia.")
-    name = f.get("filename") or f"hasil.{fmt}"
-    disp = "attachment" if dl else "inline"
-    return Response(
-        content=f["data"],
-        media_type="application/pdf" if fmt == "pdf" else _DOCX_MIME,
-        headers={"Content-Disposition": f'{disp}; filename="{name}"'},
+    return _file_response(
+        f["data"], "application/pdf" if fmt == "pdf" else _DOCX_MIME,
+        f.get("filename") or f"hasil.{fmt}", dl,
     )
 
 
@@ -1464,13 +1463,27 @@ def _report_history(request: Request, history_id: int, expect_tool: str) -> dict
     return item
 
 
-def _pdf_response(pdf: bytes, name: str, dl: int) -> Response:
-    disp = "attachment" if dl else "inline"
+def _content_disposition(name: str, dl: int) -> str:
+    """Header unduhan (RFC 6266): nama seperti "Bab 1 – Pendahuluan.docx" bukan Latin-1 dan
+    tanpa filename* membuat respons gagal (500)."""
+    name = re.sub(r"[\x00-\x1f\x7f/\\\\]+", " ", name).strip() or "unduhan"
+    plain = unicodedata.normalize("NFKD", re.sub("[\u2010-\u2015]", "-", name))
+    plain = plain.encode("ascii", "ignore").decode().replace('"', "'")
+    plain = re.sub(r"\s+", " ", plain).strip() or "unduhan"
+    kind = "attachment" if dl else "inline"
+    return f"{kind}; filename=\"{plain}\"; filename*=UTF-8''{quote(name, safe='')}"
+
+
+def _file_response(data: bytes, media_type: str, name: str, dl: int) -> Response:
     return Response(
-        content=pdf,
-        media_type="application/pdf",
-        headers={"Content-Disposition": f'{disp}; filename="{name}"'},
+        content=data,
+        media_type=media_type,
+        headers={"Content-Disposition": _content_disposition(name, dl)},
     )
+
+
+def _pdf_response(pdf: bytes, name: str, dl: int) -> Response:
+    return _file_response(pdf, "application/pdf", name, dl)
 
 
 @router.get("/ai-detect-report/{history_id}")
@@ -2014,13 +2027,7 @@ def hidden_text_result_ep(history_id: int, request: Request, dl: int = 1) -> Res
     f = get_tool_file_by_history(uid, history_id, _HIDDEN_DOCX_MIME)
     if not f or not f.get("data"):
         raise HTTPException(status_code=404, detail="Berkas Word tidak tersedia.")
-    name = f.get("filename") or "koreksi.docx"
-    disp = "attachment" if dl else "inline"
-    return Response(
-        content=f["data"],
-        media_type=_DOCX_MIME,
-        headers={"Content-Disposition": f'{disp}; filename="{name}"'},
-    )
+    return _file_response(f["data"], _DOCX_MIME, f.get("filename") or "koreksi.docx", dl)
 
 
 @router.post("/hidden-text")
