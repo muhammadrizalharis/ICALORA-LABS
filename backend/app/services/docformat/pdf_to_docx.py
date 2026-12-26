@@ -42,6 +42,18 @@ def _add_run(p, text: str, st: Style | None, size: float) -> None:
         run.font.color.rgb = RGBColor.from_string(f"{st.color:06X}")
 
 
+def has_inline_formula(par: Para) -> bool:
+    """Simbol tersimpan terpisah dari kalimatnya, jadi urutan dan spasi hurufnya tak pasti."""
+    return any(ln.pierced for ln in par.lines)
+
+
+def raw_text(ed: PdfEditor, par: Para) -> str:
+    page = ed.doc[par.lines[0].page]
+    return one_line(" ".join(
+        page.get_textbox(pymupdf.Rect(ln.x0 - 1, ln.y0, ln.x1 + 1, ln.y1)) for ln in par.lines
+    ))
+
+
 def _add_para(doc, ed: PdfEditor, par: Para) -> None:
     p = doc.add_paragraph()
     fmt = p.paragraph_format
@@ -62,11 +74,8 @@ def _add_para(doc, ed: PdfEditor, par: Para) -> None:
             fmt.first_line_indent = Pt(indent)
     if par.prefix:
         _add_run(p, par.prefix, par.base_style, par.size)
-    if any(ln.pierced for ln in par.lines) and par.new_text is None:
-        body = " ".join(
-            page.get_textbox(pymupdf.Rect(ln.x0 - 1, ln.y0, ln.x1 + 1, ln.y1)) for ln in par.lines
-        )
-        _add_run(p, one_line(body), par.base_style, par.size)
+    if has_inline_formula(par) and par.new_text is None:
+        _add_run(p, raw_text(ed, par), par.base_style, par.size)
         return
     text = par.new_text if par.new_text is not None else par.text
     pos = 0

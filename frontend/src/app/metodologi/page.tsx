@@ -13,7 +13,7 @@ const SECTIONS = [
   {
     icon: "📚",
     title: "Sumber korpus",
-    body: "Korpus pembanding dibangun sepenuhnya dari dokumen akses-terbuka: OpenAlex, PubMed Central (PMC) Open Access, DOAJ, dan metadata/abstrak publisher yang berlisensi CC0 atau CC-BY. Kami tidak menggunakan konten berbayar, berlisensi tertutup, maupun hasil scraping ilegal. Selain itu, teks dari berkas yang diunggah pengguna ICALORA-LABS disimpan sebagai pembanding tambahan (lihat bagian Privasi); isinya tidak pernah ditampilkan kepada pengguna lain.",
+    body: "Korpus pembanding utama dibangun dari dokumen akses-terbuka: OpenAlex, PubMed Central (PMC) Open Access, DOAJ, dan metadata/abstrak publisher yang berlisensi CC0 atau CC-BY. Kami tidak menggunakan konten berbayar, berlisensi tertutup, maupun hasil scraping ilegal. Selain itu, teks dari berkas yang diunggah pengguna ICALORA-LABS disimpan sebagai pembanding tambahan (lihat bagian Privasi); isinya tidak pernah ditampilkan kepada pengguna lain.",
   },
   {
     icon: "🧮",

@@ -2,7 +2,14 @@ import docx
 import pymupdf
 
 from app.services.hidden_text import docfile
-from app.services.hidden_text.typos import apply_edits, derive_edits, non_overlapping
+from app.services.hidden_text.typos import (
+    _unfixes_standard,
+    _wrapped_blocks,
+    apply_edits,
+    derive_edits,
+    non_overlapping,
+    nonstandard_edits,
+)
 
 
 def _edits(orig, fixed):
@@ -48,3 +55,37 @@ def test_pdf_white_text_is_found_but_visible_text_is_not():
     texts = " ".join(f["text"] for f in found)
     assert "nilai sempurna" in texts
     assert "terlihat normal" not in texts
+
+
+def test_nonstandard_indonesian_words_are_fixed_without_llm():
+    t = "Faktor ini mempengaruhi hasil belajar dan resikonya tidak dapat diabaikan oleh dosen."
+    assert apply_edits(t, nonstandard_edits(t)) == (
+        "Faktor ini memengaruhi hasil belajar dan risikonya tidak dapat diabaikan oleh dosen."
+    )
+    english = "The analisa module is part of the system and it is not to be renamed."
+    assert nonstandard_edits(english) == []
+
+
+def test_docx_hidden_characters_are_removed_and_formatting_kept():
+    d = docx.Document()
+    p = d.add_paragraph("Kata silu\u200bman dan ")
+    p.add_run("huruf \u0430sing").bold = True
+    d.add_paragraph("Nilai \u03a7\u00b2 dan \u0633\u200c\u0644 dibiarkan.")
+    docfile.strip_hidden_chars(d)
+    assert d.paragraphs[0].text == "Kata siluman dan huruf asing"
+    assert d.paragraphs[0].runs[1].bold is True
+    assert d.paragraphs[1].text == "Nilai \u03a7\u00b2 dan \u0633\u200c\u0644 dibiarkan."
+
+
+def test_standard_form_is_never_turned_into_nonstandard():
+    assert _unfixes_standard("terstandardisasi", "terstandarisasi")
+    assert not _unfixes_standard("standarisasi", "standardisasi")
+    assert not _unfixes_standard("hubugan", "hubungan")
+
+
+def test_text_wrapped_by_pdf_copy_is_treated_as_one_paragraph():
+    t = "Penelitian ini memakai data\nyang dikumpulkan sejak\ntahun lalu.\n\nBab Dua\nIsi baru."
+    blocks = _wrapped_blocks(t)
+    assert blocks[0] == "Penelitian ini memakai data\nyang dikumpulkan sejak\ntahun lalu."
+    assert "\n".join(blocks) == t
+    assert len(blocks) == 4

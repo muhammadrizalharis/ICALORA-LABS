@@ -1030,6 +1030,8 @@ def check_plagiarism(
     sources.extend(online_sources)
     for s in sources:
         s.pop("_fulltext", None)
+        if s.get("source") == user_corpus.SOURCE:
+            s["source"] = user_corpus.SOURCE_LABEL
     sources = [
         s
         for s in sources

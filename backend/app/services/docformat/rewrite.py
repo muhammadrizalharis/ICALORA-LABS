@@ -64,7 +64,8 @@ def paraphrase_pdf(data: bytes, style: str) -> DocResult:
     )
     for par, out in zip(paras, outs, strict=True):
         par.new_text = out
-    changed = sum(o is not None for o in outs)
+    ed.drop_harmful()  # sebelum versi Word dibuat, supaya isi PDF dan Word sama
+    changed = sum(par.new_text is not None for par in paras)
     _require_change(changed)
     files: dict[str, bytes] = {}
     try:

@@ -136,3 +136,13 @@ def test_async_transform_endpoints_are_coroutines():
     ):
         fn = getattr(tools, name)
         assert inspect.iscoroutinefunction(fn), f"{name} harus 'async def'"
+
+
+def test_download_names_from_word_are_valid_headers():
+    from app.api.tools import _file_response
+
+    r = _file_response(b"x", "application/pdf", 'hasil-Bab 1 \u2013 "Pendahuluan".docx', 1)
+    head = r.headers["content-disposition"]
+    assert head.startswith("attachment; filename=\"hasil-Bab 1 - 'Pendahuluan'.docx\"")
+    assert "filename*=UTF-8''hasil-Bab%201%20%E2%80%93" in head
+    assert _file_response(b"x", "a/b", "\u6587\u4ef6", 0).headers["content-disposition"]

@@ -16,7 +16,12 @@ import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
-from app.services.docformat.common import _AFTER_REFS_RE, is_refs_heading, word_count
+from app.services.docformat.common import (
+    _AFTER_REFS_RE,
+    is_refs_heading,
+    language,
+    word_count,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +34,30 @@ _TOKEN_RE = re.compile(
 _WORD_RE = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)*", re.UNICODE)
 _PUNCT_OK = set(".,;:!?'\"’‘“”…")
 _SPACE_RE = re.compile(r"[ \t]+")
+
+# Bentuk tidak baku menurut KBBI yang sering lolos dari model; berlaku di teks Indonesia saja.
+_NONSTANDARD = dict(
+    pair.split(">")
+    for pair in (
+        "mempengaruhi>memengaruhi analisa>analisis hipotesa>hipotesis sintesa>sintesis "
+        "diagnosa>diagnosis resiko>risiko beresiko>berisiko praktek>praktik "
+        "aktifitas>aktivitas efektifitas>efektivitas produktifitas>produktivitas "
+        "kreatifitas>kreativitas obyek>objek obyektif>objektif subyek>subjek "
+        "subyektif>subjektif sistim>sistem sistimatis>sistematis sistimatika>sistematika "
+        "kwalitas>kualitas kwantitas>kuantitas kwalitatif>kualitatif kwantitatif>kuantitatif "
+        "prosentase>persentase standarisasi>standardisasi jadual>jadwal nasehat>nasihat "
+        "ijin>izin ijasah>ijazah jaman>zaman apotik>apotek atlit>atlet karir>karier "
+        "konkrit>konkret kongkrit>konkret metoda>metode tehnik>teknik tehnologi>teknologi "
+        "silahkan>silakan himbauan>imbauan menghimbau>mengimbau merubah>mengubah "
+        "dirubah>diubah sekedar>sekadar ketrampilan>keterampilan propinsi>provinsi "
+        "managemen>manajemen kuisioner>kuesioner antri>antre difahami>dipahami"
+    ).split()
+)
+_NONSTANDARD_RE = re.compile(
+    r"(?<![\w'’-])(" + "|".join(sorted(_NONSTANDARD, key=len, reverse=True))
+    + r")(nya)?(?![\w'’])",
+    re.IGNORECASE,
+)
 
 _SYSTEM = (
     "Kamu korektor ejaan. Tulis ulang setiap bagian dengan HANYA memperbaiki: salah ketik/ejaan "
@@ -240,10 +269,34 @@ def _context(text: str, start: int, end: int) -> str:
     return ("…" if lo else "") + body + ("…" if hi < len(text) else "")
 
 
+def _unfixes_standard(wrong: str, right: str) -> bool:
+    """Model kadang mengubah bentuk baku menjadi tidak baku (standardisasi -> standarisasi)."""
+    a, b = wrong.lower(), right.lower()
+    return any(good in a and bad in b and good not in b for bad, good in _NONSTANDARD.items())
+
+
+def nonstandard_edits(text: str) -> list[Edit]:
+    """Kata tidak baku yang bentuk bakunya pasti (tanpa LLM)."""
+    if language(text) != "id":
+        return []
+    out = []
+    for m in _NONSTANDARD_RE.finditer(text):
+        w = m.group(0)
+        r = _NONSTANDARD[m.group(1).lower()] + (m.group(2) or "").lower()
+        if w.isupper():
+            r = r.upper()
+        elif w[0].isupper():
+            if not _sentence_start(text, m.start()):
+                continue  # bagian dari nama
+            r = r[0].upper() + r[1:]
+        out.append(Edit(m.start(), m.end(), r, "ejaan", w, r))
+    return out
+
+
 def _verify(pairs: dict[tuple[str, str], str], budget_end: float) -> set[tuple[str, str]]:
     """Kirim sekali lagi pasangan ejaan unik; yang tidak dipastikan salah dibuang."""
     from app.services.llm.provider import get_llm
-    from app.services.llm.tasks import _extract_json
+    from app.services.llm.tasks import _TRANSFORM_NUM_CTX, _extract_json
 
     if not pairs:
         return set()
@@ -263,6 +316,7 @@ def _verify(pairs: dict[tuple[str, str], str], budget_end: float) -> set[tuple[s
                 [{"role": "system", "content": _VERIFY_SYSTEM},
                  {"role": "user", "content": json.dumps(lines, ensure_ascii=False)}],
                 temperature=0.0, max_tokens=900,
+                num_ctx=_TRANSFORM_NUM_CTX,  # berbeda dari panggilan lain = model dimuat ulang
                 timeout=min(150.0, max(20.0, budget_end - time.monotonic())),
             )
             data = _extract_json(raw)
@@ -275,13 +329,14 @@ def _verify(pairs: dict[tuple[str, str], str], budget_end: float) -> set[tuple[s
     return ok
 
 
-def find_corrections(texts: list[str], budget_seconds: float = 900.0) -> tuple[
-    list[list[Edit]], TypoReport
-]:
-    """Untuk tiap paragraf: suntingan yang lolos. Pasangan ejaan berlaku di semua kemunculan."""
+def find_corrections(
+    texts: list[str], budget_seconds: float = 900.0, skip: frozenset[str] = frozenset()
+) -> tuple[list[list[Edit]], TypoReport]:
+    """Untuk tiap paragraf: suntingan yang lolos. Pasangan ejaan berlaku di semua kemunculan.
+    `skip`: paragraf yang teksnya tidak bisa dipercaya (rumus dari PDF) dan tidak diperiksa."""
     from app.services.llm.tasks import rewrite_units
 
-    flags = checkable(texts)
+    flags = [ok and t.strip() not in skip for t, ok in zip(texts, checkable(texts), strict=True)]
     idx = [i for i, f in enumerate(flags) if f]
     report = TypoReport(paragraphs_total=sum(1 for t in texts if t.strip()))
     per_para: list[list[Edit]] = [[] for _ in texts]
@@ -304,7 +359,8 @@ def find_corrections(texts: list[str], budget_seconds: float = 900.0) -> tuple[
     cand: dict[int, list[Edit]] = {}
     for n, i in enumerate(idx):
         if fixed[n] is not None:
-            cand[i] = derive_edits(texts[i], fixed[n], lower)
+            cand[i] = [e for e in derive_edits(texts[i], fixed[n], lower)
+                       if not _unfixes_standard(e.wrong, e.right)]
 
     pairs: dict[tuple[str, str], str] = {}
     for i, edits in cand.items():
@@ -329,8 +385,9 @@ def find_corrections(texts: list[str], budget_seconds: float = 900.0) -> tuple[
             per_para[i] = non_overlapping(per_para[i] + extra) if extra else non_overlapping(
                 per_para[i]
             )
-    else:
-        per_para = [non_overlapping(e) for e in per_para]
+    for i, t in enumerate(texts):
+        if flags[i]:
+            per_para[i] = non_overlapping(nonstandard_edits(t) + per_para[i])
 
     counts: Counter = Counter()
     first: dict[tuple, str] = {}
@@ -350,9 +407,22 @@ def find_corrections(texts: list[str], budget_seconds: float = 900.0) -> tuple[
     return per_para, report
 
 
+def _wrapped_blocks(text: str) -> list[str]:
+    """Satukan baris yang terputus di tengah kalimat (teks salinan dari PDF); tanpa ini tiap
+    awal baris dikira awal kalimat. "\\n".join(hasil) selalu sama dengan teks masukan."""
+    blocks: list[str] = []
+    for line in text.split("\n"):
+        prev = blocks[-1].rstrip() if blocks else ""
+        if prev and prev[-1] not in ".!?:;" and line.lstrip()[:1].islower():
+            blocks[-1] += "\n" + line
+        else:
+            blocks.append(line)
+    return blocks
+
+
 def correct_text(text: str) -> tuple[str, TypoReport]:
-    """Teks tempel: per baris tak kosong sebagai paragraf; kembalikan teks hasil dan laporan."""
-    lines = text.split("\n")
-    per_para, report = find_corrections(lines)
-    fixed = "\n".join(apply_edits(t, e) for t, e in zip(lines, per_para, strict=True))
+    """Teks tempel: kembalikan teks hasil (susunan baris tetap) dan laporan."""
+    blocks = _wrapped_blocks(text)
+    per_para, report = find_corrections(blocks)
+    fixed = "\n".join(apply_edits(t, e) for t, e in zip(blocks, per_para, strict=True))
     return fixed, report
